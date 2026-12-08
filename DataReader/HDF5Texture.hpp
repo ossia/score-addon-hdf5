@@ -30,7 +30,7 @@ struct HDF5_TextureReader : public HDF5ObjectBase
     struct
     {
       halp_meta(name, "Out");
-      halp::rgba_texture texture;
+      halp::rgba_texture texture{};
     } image;
   } outputs;
 
