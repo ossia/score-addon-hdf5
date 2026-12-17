@@ -155,24 +155,22 @@ target_link_libraries(score_addon_hdf5 PUBLIC
     ${ossia_hdf5_lib}
 )
 
-# The audio reader resamples with r8brain. Inside score's tree it is the r8brain
-# target; out of the tree, its static members (r8bbase.cpp) are built into the
-# plug-in: from score's sources for a developer build, from the same r8brain
-# commit score pins for an SDK build, since the SDK ships neither.
+# The audio reader resamples with r8brain, which libossia vendors. Inside
+# score's tree it is the r8brain target; out of the tree, its static members
+# (r8bbase.cpp) are built into the plug-in: from score's sources for a developer
+# build, from the copy the SDK ships for an SDK build.
 if(TARGET r8brain)
   target_link_libraries(score_addon_hdf5 PRIVATE "$<BUILD_INTERFACE:r8brain>")
 else()
   if(EXISTS "${SCORE_SDK}")
-    include(FetchContent)
-    FetchContent_Declare(hdf5_r8brain
-      URL https://github.com/avaneev/r8brain-free-src/archive/b3f0753d90b3325b8ea8a08fd699e8e6db26e5b5.tar.gz
-      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-      SOURCE_SUBDIR no-cmake
-    )
-    FetchContent_MakeAvailable(hdf5_r8brain)
-    set(HDF5_R8BRAIN_DIR "${hdf5_r8brain_SOURCE_DIR}")
+    set(HDF5_R8BRAIN_DIR "${SCORE_SDK}/include/r8brain-free-src")
   else()
     set(HDF5_R8BRAIN_DIR "${OSSIA_3RDPARTY_FOLDER}/r8brain-free-src")
+  endif()
+  if(NOT EXISTS "${HDF5_R8BRAIN_DIR}/r8bbase.cpp")
+    message(FATAL_ERROR
+      "r8brain was not found in '${HDF5_R8BRAIN_DIR}': the HDF5 audio reader "
+      "needs an SDK of a score that ships it, or score's sources.")
   endif()
   set_source_files_properties("${HDF5_R8BRAIN_DIR}/r8bbase.cpp"
     PROPERTIES
