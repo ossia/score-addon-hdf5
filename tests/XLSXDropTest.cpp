@@ -1,35 +1,41 @@
-// An .xlsx dropped on the timeline gives what the same table dropped as a .csv
-// gives: one automation per column, normalized to [0, 1], with the column's
-// min and max as its range. Dropped through score's own drop handlers, with the
-// add-on loaded as a plug-in.
+// A data file dropped on the timeline with this add-on loaded as a plug-in,
+// through score's own drop handlers: a .csv, an .xlsx or an .h5 each gives one
+// Dataset that reads the file, and nothing next to it.
 
 #include "XLSXTestWorkbook.hpp"
 
 #include <Process/Drop/ProcessDropHandler.hpp>
 #include <Process/Process.hpp>
 
-#include <Automation/AutomationModel.hpp>
-#include <Curve/CurveModel.hpp>
-#include <Curve/Segment/CurveSegmentModel.hpp>
 #include <Scenario/Commands/CommandAPI.hpp>
 #include <Scenario/Commands/Interval/AddProcessToInterval.hpp>
 #include <Scenario/Document/Interval/IntervalModel.hpp>
 #include <Scenario/Process/ScenarioModel.hpp>
 
 #include <score/application/GUIApplicationContext.hpp>
-#include <score/command/Dispatchers/MacroCommandDispatcher.hpp>
 
 #include <core/document/Document.hpp>
 
 #include <QApplication>
-#include <QInputDialog>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QElapsedTimer>
+#include <QLabel>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 
-#include <catch2/catch_approx.hpp>
+#include <Dataset/ImportDialog.hpp>
+#include <Dataset/Model.hpp>
+#include <Dataset/Settings/Model.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <highfive/highfive.hpp>
 #include <score_test/App.hpp>
 #include <score_test/Document.hpp>
 #include <score_test/Project.hpp>
@@ -38,18 +44,22 @@
 #include <string>
 #include <vector>
 
-using Catch::Approx;
 using namespace xlsx_test;
 
 namespace
 {
-struct DroppedAutomation
+template <typename F>
+bool waitFor(F&& pred, int ms = 10000)
 {
-  std::string name;
-  double min{};
-  double max{};
-  std::vector<QPointF> points;
-};
+  QElapsedTimer timer;
+  timer.start();
+  while(!pred() && timer.elapsed() < ms)
+  {
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    QThread::msleep(1);
+  }
+  return pred();
+}
 
 Scenario::ProcessModel* mainScenario(score::Document& doc)
 {
@@ -59,9 +69,17 @@ Scenario::ProcessModel* mainScenario(score::Document& doc)
   return nullptr;
 }
 
+struct Dropped
+{
+  //! The drops of every handler that took the file
+  int drops{};
+  //! The Dataset among them, set up as its drop says
+  Dataset::ProcessModel* dataset{};
+};
+
 //! `file` dropped in an empty spot of the main scenario: each drop's process
 //! in a new box, set up as the drop says.
-std::vector<DroppedAutomation> drop(score::Document& doc, const QString& file)
+Dropped drop(score::Document& doc, const QString& file)
 {
   auto* scenario = mainScenario(doc);
   REQUIRE(scenario);
@@ -71,8 +89,11 @@ std::vector<DroppedAutomation> drop(score::Document& doc, const QString& file)
   const auto& handlers = doc.context().app.interfaces<Process::ProcessDropHandlerList>();
   auto drops = handlers.getDrop(mime, doc.context());
 
-  std::vector<DroppedAutomation> res;
-  res.reserve(drops.size());
+  Dropped res;
+  res.drops = int(drops.size());
+  if(drops.empty())
+    return res;
+
   Scenario::Command::Macro m{new Scenario::Command::AddProcessInNewBoxMacro, doc.context()};
   for(auto& d : drops)
   {
@@ -81,21 +102,24 @@ std::vector<DroppedAutomation> drop(score::Document& doc, const QString& file)
     auto* p = m.createProcessInNewSlot(box, d.creation);
     REQUIRE(p);
     score::Dispatcher_T disp{m};
-    d.setup(*p, disp);
-
-    auto* automation = qobject_cast<Automation::ProcessModel*>(p);
-    REQUIRE(automation);
-    DroppedAutomation a{d.creation.prettyName.toStdString(), automation->min(),
-                        automation->max(), {}};
-    const auto& segments = automation->curve().sortedSegments();
-    if(!segments.empty())
-      a.points.push_back(segments.front()->start());
-    for(const auto* s : segments)
-      a.points.push_back(s->end());
-    res.push_back(std::move(a));
+    if(d.setup)
+      d.setup(*p, disp);
+    if(auto* ds = qobject_cast<Dataset::ProcessModel*>(p))
+      res.dataset = ds;
   }
   m.commit();
   return res;
+}
+
+//! The table of the Dataset `res` dropped, once read
+Dataset::TablePtr table(const Dropped& res)
+{
+  REQUIRE(res.dataset);
+  auto& p = *res.dataset;
+  REQUIRE(waitFor([&] {
+    return p.status() == Dataset::ProcessModel::Status::Ready && p.table();
+  }));
+  return p.table();
 }
 
 //! Calls `answer` with the next modal dialog once it is open, from inside its
@@ -133,7 +157,39 @@ T* expectDialog(QWidget& w)
   return d;
 }
 
-// Columns: increasing, increasing from 10, a hole in the middle, text.
+QStringList items(const QComboBox& c)
+{
+  QStringList res;
+  for(int i = 0; i < c.count(); i++)
+    res.push_back(c.itemText(i));
+  return res;
+}
+
+//! Drops without the import dialog, unless the file leaves a choice
+void noImportDialog(const score::GUIApplicationContext& ctx)
+{
+  auto& s = ctx.settings<Dataset::Settings::Model>();
+  s.setShowImportDialog(false);
+  s.setDropStorage(Dataset::Settings::DropStorages{}.reference);
+}
+
+std::vector<std::string> names(const Dataset::Table& t)
+{
+  std::vector<std::string> res;
+  for(const auto& c : t.columns)
+    res.push_back(c.name);
+  return res;
+}
+
+std::vector<ossia::value> values(const Dataset::Table& t, std::size_t col)
+{
+  std::vector<ossia::value> res;
+  for(int64_t r = 0; r < t.rows; r++)
+    res.push_back(t.value(col, r));
+  return res;
+}
+
+// Columns: increasing, increasing from 10, a non-finite value, text.
 const QByteArray tableRows = R"(
 <row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c><c r="C1" t="inlineStr"><is><t>gap</t></is></c><c r="D1" t="inlineStr"><is><t>label</t></is></c></row>
 <row r="2"><c r="A2"><v>0</v></c><c r="B2"><v>10</v></c><c r="C2"><v>1</v></c><c r="D2" t="inlineStr"><is><t>x</t></is></c></row>
@@ -142,102 +198,84 @@ const QByteArray tableRows = R"(
 
 const QByteArray tableCSV = "a,b,gap,label\n0,10,1,x\n5,20,inf,y\n10,30,3,z\n";
 
-void checkTable(const std::vector<DroppedAutomation>& res)
+void checkTable(const Dataset::Table& t)
 {
-  REQUIRE(res.size() == 4);
-  const std::vector<QPointF> ramp{{0., 0.}, {0.5, 0.5}, {1., 1.}};
-
-  CHECK(res[0].name == "a");
-  CHECK(res[0].min == Approx(0.));
-  CHECK(res[0].max == Approx(10.));
-  CHECK(res[0].points == ramp);
-
-  CHECK(res[1].name == "b");
-  CHECK(res[1].min == Approx(10.));
-  CHECK(res[1].max == Approx(30.));
-  CHECK(res[1].points == ramp);
-
-  // The hole stays out of the range and out of the curve.
-  CHECK(res[2].name == "gap");
-  CHECK(res[2].min == Approx(1.));
-  CHECK(res[2].max == Approx(3.));
-  CHECK(res[2].points == std::vector<QPointF>{{0., 0.}, {1., 1.}});
-
-  // Text reads as 0: a flat automation, as a CSV text column gives.
-  CHECK(res[3].name == "label");
-  CHECK(res[3].min == Approx(0.));
-  CHECK(res[3].max == Approx(0.));
-  CHECK(res[3].points == std::vector<QPointF>{{0., 0.}, {0.5, 0.}, {1., 0.}});
+  CHECK(names(t) == std::vector<std::string>{"a", "b", "gap", "label"});
+  REQUIRE(t.rows == 3);
+  CHECK(values(t, 0) == std::vector<ossia::value>{0, 5, 10});
+  CHECK(values(t, 1) == std::vector<ossia::value>{10, 20, 30});
+  CHECK(t.columns[2].nonFinite == 1);
+  CHECK(t.columns[2].min == 1.f);
+  CHECK(t.columns[2].max == 3.f);
+  CHECK(
+      values(t, 3)
+      == std::vector<ossia::value>{std::string("x"), std::string("y"), std::string("z")});
 }
 
-void checkSame(const std::vector<DroppedAutomation>& a, const std::vector<DroppedAutomation>& b)
+//! Writes an HDF5 file with `fill`
+template <typename F>
+QString h5(Folder& folder, const QString& name, F&& fill)
 {
-  REQUIRE(a.size() == b.size());
-  for(std::size_t i = 0; i < a.size(); i++)
-  {
-    INFO("column " << i);
-    CHECK(a[i].name == b[i].name);
-    CHECK(a[i].min == b[i].min);
-    CHECK(a[i].max == b[i].max);
-    CHECK(a[i].points == b[i].points);
-  }
+  const QString path = folder.dir.filePath(name);
+  HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+  fill(f);
+  return path;
+}
+
+const std::vector<std::vector<float>> matrix{
+    {0.f, 10.f, 100.f}, {1.f, 11.f, 101.f}, {2.f, 12.f, 102.f}, {3.f, 13.f, 103.f}};
+
+void checkMatrix(const Dataset::Table& t)
+{
+  CHECK(names(t) == std::vector<std::string>{"col0", "col1", "col2"});
+  REQUIRE(t.rows == 4);
+  for(int c = 0; c < 3; c++)
+    for(int r = 0; r < 4; r++)
+      CHECK(t.numeric(c, r)[0] == matrix[r][c]);
 }
 }
 
-TEST_CASE("an .xlsx drops as the same table in .csv does", "[addons][xlsx][drop][app]")
+TEST_CASE("a .csv drops as one Dataset, and no automation", "[addons][csv][drop][app]")
 {
   score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
     auto* doc = score::test::new_document(ctx);
     REQUIRE(doc);
+    noImportDialog(ctx);
     Folder folder;
 
-    const auto xlsx = drop(*doc, folder.oneSheet("table.xlsx", tableRows));
-    const auto csv = drop(*doc, folder.file("table.csv", tableCSV));
-    checkTable(xlsx);
-    checkTable(csv);
-    checkSame(xlsx, csv);
-
-    // .xlsm is the same format with macros, which are not read.
-    checkSame(drop(*doc, folder.oneSheet("table.xlsm", tableRows)), xlsx);
+    const auto res = drop(*doc, folder.file("table.csv", tableCSV));
+    CHECK(res.drops == 1);
+    REQUIRE(res.dataset);
+    CHECK(res.dataset->recipe().format == "csv");
+    checkTable(*table(res));
   });
 }
 
-TEST_CASE("a .csv with short rows drops as it always has", "[addons][csv][drop][app]")
+TEST_CASE("an .xlsx drops as a Dataset, the same as its .csv", "[addons][xlsx][drop][app]")
 {
   score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
     auto* doc = score::test::new_document(ctx);
     REQUIRE(doc);
+    noImportDialog(ctx);
     Folder folder;
 
-    // A short row leaves no gap: the next values of its missing columns move
-    // up. A value past the header's columns is not read.
-    const auto res = drop(
-        *doc, folder.file("short.csv", "a,b,c\n1,10,100\n2,20\n3\n4,40,400,4000\n"));
-    REQUIRE(res.size() == 3);
-    auto checkPoints = [](const DroppedAutomation& a, const std::vector<QPointF>& expected) {
-      INFO(a.name);
-      REQUIRE(a.points.size() == expected.size());
-      for(std::size_t i = 0; i < expected.size(); i++)
-      {
-        CHECK(a.points[i].x() == Approx(expected[i].x()));
-        CHECK(a.points[i].y() == Approx(expected[i].y()));
-      }
-    };
+    const auto xlsx = drop(*doc, folder.oneSheet("table.xlsx", tableRows));
+    CHECK(xlsx.drops == 1);
+    REQUIRE(xlsx.dataset);
+    CHECK(xlsx.dataset->recipe().format == "xlsx");
+    CHECK(xlsx.dataset->recipe().sheetOrDataset == "Data");
+    const auto fromXLSX = table(xlsx);
+    checkTable(*fromXLSX);
 
-    CHECK(res[0].name == "a");
-    CHECK(res[0].min == Approx(1.));
-    CHECK(res[0].max == Approx(4.));
-    checkPoints(res[0], {{0., 0.}, {1. / 3, 1. / 3}, {2. / 3, 2. / 3}, {1., 1.}});
+    const auto csv = drop(*doc, folder.file("table.csv", tableCSV));
+    CHECK(Dataset::sameContents(*fromXLSX, *table(csv)));
 
-    CHECK(res[1].name == "b");
-    CHECK(res[1].min == Approx(10.));
-    CHECK(res[1].max == Approx(40.));
-    checkPoints(res[1], {{0., 0.}, {0.5, 1. / 3}, {1., 1.}});
-
-    CHECK(res[2].name == "c");
-    CHECK(res[2].min == Approx(100.));
-    CHECK(res[2].max == Approx(400.));
-    checkPoints(res[2], {{0., 0.}, {1., 1.}});
+    // .xlsm is the same format with macros, which are not read.
+    const auto xlsm = drop(*doc, folder.oneSheet("table.xlsm", tableRows));
+    CHECK(xlsm.drops == 1);
+    REQUIRE(xlsm.dataset);
+    CHECK(xlsm.dataset->recipe().format == "xlsx");
+    CHECK(Dataset::sameContents(*fromXLSX, *table(xlsm)));
   });
 }
 
@@ -246,6 +284,7 @@ TEST_CASE("an .xlsx of several sheets drops the sheet picked", "[addons][xlsx][d
   score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
     auto* doc = score::test::new_document(ctx);
     REQUIRE(doc);
+    noImportDialog(ctx);
     Folder folder;
     const auto file = folder.zip(
         "two.xlsx",
@@ -263,31 +302,120 @@ TEST_CASE("an .xlsx of several sheets drops the sheet picked", "[addons][xlsx][d
 
     SECTION("picked")
     {
-      QStringList offered;
+      // Asked even with the dialog turned off: only the user knows which
+      QStringList offered, before, after;
       DialogAnswer answer{[&](QWidget& w) {
-        auto* dialog = expectDialog<QInputDialog>(w);
-        if(!dialog)
+        auto* d = expectDialog<Dataset::ImportDialog>(w);
+        if(!d)
           return;
-        CHECK(dialog->labelText().contains(u"two.xlsx"));
-        offered = dialog->comboBoxItems();
-        dialog->setTextValue(QStringLiteral("Table"));
-        dialog->accept();
+        auto* part = d->findChild<QComboBox*>("part");
+        auto* time = d->findChild<QComboBox*>("timeColumn");
+        if(!part || !time)
+        {
+          d->reject();
+          return;
+        }
+        offered = items(*part);
+        before = items(*time);
+        part->setCurrentIndex(part->findText("Table"));
+        after = items(*time);
+        d->accept();
       }};
       const auto res = drop(*doc, file);
       CHECK(answer.asked);
       CHECK(offered == QStringList{"Notes", "Table"});
-      checkTable(res);
+      CHECK(before == QStringList{"None", "n"});
+      CHECK(after == QStringList{"None", "a", "b", "gap", "label"});
+      CHECK(res.drops == 1);
+      REQUIRE(res.dataset);
+      CHECK(res.dataset->recipe().sheetOrDataset == "Table");
+      checkTable(*table(res));
     }
 
     SECTION("cancelled")
     {
       DialogAnswer answer{[](QWidget& w) {
-        if(auto* dialog = expectDialog<QInputDialog>(w))
-          dialog->reject();
+        if(auto* d = expectDialog<Dataset::ImportDialog>(w))
+          d->reject();
       }};
-      CHECK(drop(*doc, file).empty());
+      CHECK(drop(*doc, file).drops == 0);
       CHECK(answer.asked);
     }
+  });
+}
+
+// The import dialog of an .xlsx offers its header and skipped rows, not a
+// delimiter; rows skipped past the last one cannot be read, and are not
+// imported; the sheet read without its header is what the preview shows.
+TEST_CASE("an .xlsx in the import dialog: what it previews is what it reads", "[addons][xlsx][drop][app]")
+{
+  score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
+    auto* doc = score::test::new_document(ctx);
+    REQUIRE(doc);
+    noImportDialog(ctx);
+    ctx.settings<Dataset::Settings::Model>().setShowImportDialog(true);
+    Folder folder;
+    const QString file = folder.oneSheet("table.xlsx", tableRows);
+
+    bool offered = false, delimiter = true, refused = false, readAgain = false;
+    QString reason;
+    QStringList names;
+    int previewRows = -1;
+    DialogAnswer answer{[&](QWidget& w) {
+      auto* d = expectDialog<Dataset::ImportDialog>(w);
+      if(!d)
+        return;
+      auto* header = d->findChild<QCheckBox*>("header");
+      auto* skip = d->findChild<QSpinBox*>("skipRows");
+      auto* time = d->findChild<QComboBox*>("timeColumn");
+      auto* preview = d->findChild<QTableWidget*>("preview");
+      // Why the settings cannot be read: the warning under the summary
+      auto* summary = d->findChild<QLabel*>("summaryWarning");
+      auto* buttons = d->findChild<QDialogButtonBox*>();
+      if(!header || !skip || !time || !preview || !summary || !buttons)
+      {
+        d->reject();
+        return;
+      }
+      auto* ok = buttons->button(QDialogButtonBox::Ok);
+      offered = header->isVisibleTo(d) && skip->isVisibleTo(d);
+      delimiter = d->findChild<QComboBox*>("delimiter") != nullptr;
+
+      skip->setValue(10);
+      waitFor([&] { return !d->busy(); });
+      refused = !ok->isEnabled();
+      reason = summary->text();
+      skip->setValue(0);
+      waitFor([&] { return !d->busy(); });
+      readAgain = ok->isEnabled();
+
+      header->setChecked(false);
+      waitFor([&] { return !d->busy(); });
+      time->setCurrentIndex(time->findData(-1));
+      previewRows = preview->rowCount();
+      for(int c = 0; c < preview->columnCount(); c++)
+        names.push_back(preview->horizontalHeaderItem(c)->text().section(QStringLiteral(" ("), 0, 0));
+      d->accept();
+    }};
+    const auto res = drop(*doc, file);
+    CHECK(answer.asked);
+    CHECK(offered);
+    CHECK_FALSE(delimiter);
+    CHECK(refused);
+    INFO(reason.toStdString());
+    CHECK(reason.contains(QStringLiteral("has no cells")));
+    CHECK(readAgain);
+
+    REQUIRE(res.dataset);
+    CHECK_FALSE(res.dataset->recipe().header);
+    const auto t = table(res);
+    CHECK(t->rows == previewRows);
+    CHECK(t->rows == 4);
+    QStringList read;
+    for(const auto& c : t->columns)
+      read.push_back(QString::fromStdString(c.name));
+    CHECK(read == names);
+    CHECK(t->value(0, 0) == ossia::value{std::string("a")});
   });
 }
 
@@ -296,6 +424,7 @@ TEST_CASE("a damaged .xlsx says so and drops nothing", "[addons][xlsx][drop][app
   score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
     auto* doc = score::test::new_document(ctx);
     REQUIRE(doc);
+    noImportDialog(ctx);
     Folder folder;
 
     QString message;
@@ -306,8 +435,77 @@ TEST_CASE("a damaged .xlsx says so and drops nothing", "[addons][xlsx][drop][app
         box->close();
       }
     }};
-    CHECK(drop(*doc, folder.file("broken.xlsx", "not a zip")).empty());
+    CHECK(drop(*doc, folder.file("broken.xlsx", "not a zip")).drops == 0);
     CHECK(answer.asked);
     CHECK(message.contains(u"broken.xlsx"));
+  });
+}
+
+TEST_CASE("an .h5 drops as a Dataset of all the columns of a dataset", "[addons][hdf5][drop][app]")
+{
+  score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
+    auto* doc = score::test::new_document(ctx);
+    REQUIRE(doc);
+    noImportDialog(ctx);
+    Folder folder;
+
+    SECTION("one dataset: read without asking")
+    {
+      const auto file = h5(folder, "one.h5", [](HighFive::File& f) {
+        f.createDataSet("/group/only", matrix);
+      });
+      DialogAnswer none{[](QWidget& w) { w.close(); }};
+      const auto res = drop(*doc, file);
+      CHECK_FALSE(none.asked);
+      CHECK(res.drops == 1);
+      REQUIRE(res.dataset);
+      CHECK(res.dataset->recipe().format == "hdf5");
+      CHECK(res.dataset->recipe().sheetOrDataset == "/group/only");
+      checkMatrix(*table(res));
+    }
+
+    SECTION("several: the one picked")
+    {
+      const auto file = h5(folder, "two.h5", [](HighFive::File& f) {
+        f.createDataSet("/a", std::vector<double>{1., 2.});
+        f.createDataSet("/m", matrix);
+      });
+      QStringList offered;
+      DialogAnswer answer{[&](QWidget& w) {
+        auto* d = expectDialog<Dataset::ImportDialog>(w);
+        if(!d)
+          return;
+        if(auto* part = d->findChild<QComboBox*>("part"))
+        {
+          offered = items(*part);
+          part->setCurrentIndex(part->findText("/m"));
+          d->accept();
+        }
+        else
+          d->reject();
+      }};
+      const auto res = drop(*doc, file);
+      CHECK(answer.asked);
+      CHECK(offered == QStringList{"/a", "/m"});
+      CHECK(res.drops == 1);
+      REQUIRE(res.dataset);
+      CHECK(res.dataset->recipe().sheetOrDataset == "/m");
+      checkMatrix(*table(res));
+    }
+
+    SECTION("not an HDF5 file: an error, no drop")
+    {
+      QString message;
+      DialogAnswer answer{[&](QWidget& w) {
+        if(auto* box = expectDialog<QMessageBox>(w))
+        {
+          message = box->text();
+          box->close();
+        }
+      }};
+      CHECK(drop(*doc, folder.file("broken.h5", "not hdf5")).drops == 0);
+      CHECK(answer.asked);
+      CHECK(message.contains(u"broken.h5"));
+    }
   });
 }
