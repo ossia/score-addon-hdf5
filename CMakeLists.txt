@@ -92,6 +92,8 @@ add_library(score_addon_datareader
     DataReader/Table.hpp
     DataReader/XLSXReader.hpp
     DataReader/XLSXReader.cpp
+    DataReader/DropXLSX.hpp
+    DataReader/DropXLSX.cpp
 
     score_addon_datareader.cpp
     score_addon_datareader.hpp
