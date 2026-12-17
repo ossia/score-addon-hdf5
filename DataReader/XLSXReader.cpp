@@ -288,10 +288,10 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
          && xml.name() == u"Relationship")
       {
         const auto a = xml.attributes();
-        if(a.value(u"Type").endsWith(u"/worksheet")
-           && a.value(u"TargetMode") != u"External")
+        if(a.value(QLatin1String("Type")).endsWith(u"/worksheet")
+           && a.value(QLatin1String("TargetMode")) != u"External")
           targets.insert_or_assign(
-              a.value(u"Id").toString(), resolveTarget(a.value(u"Target").toString()));
+              a.value(QLatin1String("Id")).toString(), resolveTarget(a.value(QLatin1String("Target")).toString()));
       }
     }
     if(xml.hasError())
@@ -308,7 +308,7 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
     if(xml.readNext() != QXmlStreamReader::StartElement || xml.name() != u"sheet")
       continue;
     const auto a = xml.attributes();
-    if(!a.value(u"state").isEmpty() && a.value(u"state") != u"visible")
+    if(!a.value(QLatin1String("state")).isEmpty() && a.value(QLatin1String("state")) != u"visible")
       continue; // "hidden", "veryHidden"
 
     // The id is r:id, in the relationships namespace; match it by local name.
@@ -320,7 +320,7 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
     auto it = targets.find(id);
     if(it == targets.end())
       continue;
-    sheets.push_back({a.value(u"name").toString(), it->second});
+    sheets.push_back({a.value(QLatin1String("name")).toString(), it->second});
   }
   if(xml.hasError())
   {
@@ -389,7 +389,8 @@ readXLSXSheet(const QString& file, const XLSXSheet& sheet, QString& error)
     {
       // "A1:P48896": a hint for the initial size. It may be missing or
       // overstate the sheet, so it is not trusted past 2^24 cells.
-      const QStringView ref = xml.attributes().value(u"ref");
+      const auto attributes = xml.attributes();
+      const QStringView ref = attributes.value(QLatin1String("ref"));
       const auto colon = ref.indexOf(u':');
       const QStringView last = colon < 0 ? ref : ref.mid(colon + 1);
       const int first = rowOfReference(colon < 0 ? ref : ref.left(colon));
@@ -424,8 +425,8 @@ readXLSXSheet(const QString& file, const XLSXSheet& sheet, QString& error)
           // Not kept while the cell is read: the reader would then copy its
           // attributes at the next element.
           const auto attributes = xml.attributes();
-          col = columnOfReference(attributes.value(u"r"));
-          type = cellType(attributes.value(u"t"));
+          col = columnOfReference(attributes.value(QLatin1String("r")));
+          type = cellType(attributes.value(QLatin1String("t")));
         }
         if(col < 0)
           col = next;
