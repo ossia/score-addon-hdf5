@@ -5,6 +5,7 @@
 #include <DataReader/CommandFactory.hpp>
 #include <DataReader/DropCSV.hpp>
 #include <DataReader/DropHDF5.hpp>
+#include <DataReader/DropXLSX.hpp>
 
 #include <score_addon_datareader_commands_files.hpp>
 
@@ -19,7 +20,8 @@ std::vector<score::InterfaceBase*> score_addon_datareader::factories(
 {
   return instantiate_factories<
       score::ApplicationContext, FW<Process::ProcessDropHandler, DataReader::DropHandler,
-                                    DataReader::CSVDropHandler>>(ctx, key);
+                                    DataReader::CSVDropHandler,
+                                    DataReader::XLSXDropHandler>>(ctx, key);
 }
 
 std::pair<const CommandGroupKey, CommandGeneratorMap>
