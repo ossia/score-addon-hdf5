@@ -216,5 +216,31 @@ if(SCORE_TESTING AND COMMAND score_add_test)
   target_include_directories(score_addon_hdf5_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${SCORE_ROOT_SOURCE_DIR}/3rdparty/avendish/include")
+
+  # The .xlsx reader on workbooks the test writes: sheet listing, cell types,
+  # gaps, namespace prefixes and damaged files.
+  score_add_test(score_addon_xlsx_reader_test
+    SOURCES
+      tests/XLSXReaderTest.cpp
+      DataReader/XLSXReader.cpp
+    LIBS
+      ossia)
+  target_include_directories(score_addon_xlsx_reader_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+
+  # .xlsx and .csv dropped through score's drop handlers, with this add-on
+  # loaded as a plug-in from <build>/plugins: needs the dynamic plug-ins.
+  if(NOT SCORE_STATIC_PLUGINS)
+    score_add_test(score_addon_xlsx_drop_test
+      APP
+      SOURCES
+        tests/XLSXDropTest.cpp
+      PLUGINS
+        score_lib_process score_plugin_curve score_plugin_automation
+        score_plugin_scenario)
+    target_include_directories(score_addon_xlsx_drop_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}" "${SCORE_ROOT_SOURCE_DIR}/tests/fixtures")
+    add_dependencies(score_addon_xlsx_drop_test score_addon_datareader)
+  endif()
 endif()
 
