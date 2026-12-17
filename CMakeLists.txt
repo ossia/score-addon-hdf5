@@ -81,47 +81,35 @@ elseif(TARGET hdf5-static)
 elseif(TARGET hdf5::hdf5)
   set(ossia_hdf5_lib hdf5::hdf5)
 endif()
-add_library(score_addon_datareader
-    DataReader/CommandFactory.hpp
-    DataReader/DropHDF5.hpp
-    DataReader/DropHDF5.cpp
-    DataReader/DropCSV.hpp
-    DataReader/DropCSV.cpp
-    DataReader/DropTable.hpp
-    DataReader/DropTable.cpp
-    DataReader/Table.hpp
-    DataReader/XLSXReader.hpp
-    DataReader/XLSXReader.cpp
-    DataReader/DropXLSX.hpp
-    DataReader/DropXLSX.cpp
 
-    score_addon_datareader.cpp
-    score_addon_datareader.hpp
-)
+# The readers of .xlsx / .xlsm workbooks and HDF5 files for the Dataset
+# process: a file dropped on the timeline becomes a Dataset.
+if(TARGET score_plugin_dataset)
+  add_library(score_addon_datareader
+      DataReader/HDF5Reader.hpp
+      DataReader/HDF5Reader.cpp
+      DataReader/XLSXReader.hpp
+      DataReader/XLSXReader.cpp
 
-score_optimize_in_debug_mode(score_addon_datareader)
+      score_addon_datareader.cpp
+      score_addon_datareader.hpp
+  )
 
-score_generate_command_list_file(
-  score_addon_datareader
-  "DataReader/CommandFactory.hpp"
-)
-target_link_libraries(score_addon_datareader PUBLIC
-    score_plugin_avnd
-    score_plugin_automation
-    score_plugin_curve
-    ${ossia_hdf5_lib}
-    HighFive::HighFive
-)
+  score_optimize_in_debug_mode(score_addon_datareader)
 
-target_include_directories(score_addon_datareader PUBLIC
-    "${3RDPARTY_FOLDER}/csv2/include"
-)
+  target_link_libraries(score_addon_datareader PUBLIC
+      score_plugin_dataset
+      ${ossia_hdf5_lib}
+      HighFive::HighFive
+  )
+
+  setup_score_plugin(score_addon_datareader)
+endif()
+
 if(COMMAND score_register_license)
   score_register_license(HDF5 URL "https://www.hdfgroup.org" FILES "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/hdf5/LICENSE")
   score_register_license(HighFive URL "https://github.com/highfive-devs/highfive" FILES "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/HighFive/LICENSE")
 endif()
-
-setup_score_plugin(score_addon_datareader)
 
 add_library(score_addon_hdf5
     DataReader/HDF5Ports.hpp
@@ -200,15 +188,19 @@ avnd_score_plugin_finalize(
   PLUGIN_UUID "81d2b26d-e225-4a22-ad49-57d65b47b124"
 )
 
-# The readers driven the way the executor drives them, on files with an empty
-# dataset and datasets HighFive cannot read into numbers.
-if(SCORE_TESTING AND COMMAND score_add_test)
+if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
+  # The readers driven the way the executor drives them, on files with an
+  # empty dataset and datasets HighFive cannot read into numbers; the Dataset
+  # reader on datasets of one and two dimensions and on files it cannot read.
   score_add_test(score_addon_hdf5_reader_test
     SOURCES
       tests/HDF5ReaderTest.cpp
       DataReader/HDF5Ports.cpp
       DataReader/HDF5DataReader.cpp
       DataReader/HDF5Texture.cpp
+      DataReader/HDF5Reader.cpp
+    PLUGINS
+      score_plugin_dataset
     LIBS
       score_lib_state
       HighFive::HighFive
@@ -218,29 +210,30 @@ if(SCORE_TESTING AND COMMAND score_add_test)
     "${SCORE_ROOT_SOURCE_DIR}/3rdparty/avendish/include")
 
   # The .xlsx reader on workbooks the test writes: sheet listing, cell types,
-  # gaps, namespace prefixes and damaged files.
+  # gaps, header and skipped rows, namespace prefixes and damaged files.
   score_add_test(score_addon_xlsx_reader_test
     SOURCES
       tests/XLSXReaderTest.cpp
       DataReader/XLSXReader.cpp
-    LIBS
-      ossia)
+    PLUGINS
+      score_plugin_dataset)
   target_include_directories(score_addon_xlsx_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}")
 
-  # .xlsx and .csv dropped through score's drop handlers, with this add-on
-  # loaded as a plug-in from <build>/plugins: needs the dynamic plug-ins.
+  # .csv, .xlsx and .h5 dropped through score's drop handlers, with this
+  # add-on loaded as a plug-in from <build>/plugins: needs the dynamic plug-ins.
   if(NOT SCORE_STATIC_PLUGINS)
     score_add_test(score_addon_xlsx_drop_test
       APP
       SOURCES
         tests/XLSXDropTest.cpp
       PLUGINS
-        score_lib_process score_plugin_curve score_plugin_automation
-        score_plugin_scenario)
+        score_lib_process score_plugin_scenario score_plugin_dataset
+      LIBS
+        HighFive::HighFive
+        ${ossia_hdf5_lib})
     target_include_directories(score_addon_xlsx_drop_test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}" "${SCORE_ROOT_SOURCE_DIR}/tests/fixtures")
     add_dependencies(score_addon_xlsx_drop_test score_addon_datareader)
   endif()
 endif()
-
