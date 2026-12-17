@@ -87,6 +87,9 @@ add_library(score_addon_datareader
     DataReader/DropHDF5.cpp
     DataReader/DropCSV.hpp
     DataReader/DropCSV.cpp
+    DataReader/DropTable.hpp
+    DataReader/DropTable.cpp
+    DataReader/Table.hpp
 
     score_addon_datareader.cpp
     score_addon_datareader.hpp
