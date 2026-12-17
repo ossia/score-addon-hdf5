@@ -90,6 +90,8 @@ add_library(score_addon_datareader
     DataReader/DropTable.hpp
     DataReader/DropTable.cpp
     DataReader/Table.hpp
+    DataReader/XLSXReader.hpp
+    DataReader/XLSXReader.cpp
 
     score_addon_datareader.cpp
     score_addon_datareader.hpp
