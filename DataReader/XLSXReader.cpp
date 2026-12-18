@@ -345,7 +345,7 @@ struct SheetReader
 
 //! A cell of the time column as nanoseconds in `unit`.
 std::optional<int64_t>
-cellTime(const Sheet& s, const Cell& c, Dataset::TimeUnit unit) noexcept
+cellTime(const Sheet& s, const Cell& c, Dataset::TimeFormat unit) noexcept
 {
   switch(c.kind)
   {
@@ -661,7 +661,7 @@ buildTable(const Sheet& s, const Dataset::Recipe& recipe, QString& error)
       for(const auto& c : cells)
         if(c.column == tc)
         {
-          t = cellTime(s, c, recipe.timeUnit);
+          t = cellTime(s, c, Dataset::TimeFormat::of(recipe));
           break;
         }
       if(!t)

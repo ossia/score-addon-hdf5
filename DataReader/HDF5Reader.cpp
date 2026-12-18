@@ -156,10 +156,13 @@ void readRows(const Opened& o, int64_t first, int64_t count, T* out)
 }
 
 template <typename T>
-std::optional<int64_t> toTime(T v, Dataset::TimeUnit unit) noexcept
+std::optional<int64_t> toTime(T v, Dataset::TimeFormat unit) noexcept
 {
-  if constexpr(std::is_integral_v<T>)
-    return Dataset::toNanoseconds(int64_t(v), unit);
+  if constexpr(std::is_same_v<T, uint64_t>)
+    return v > uint64_t(INT64_MAX) ? std::nullopt
+                                   : Dataset::toNanoseconds(int64_t(v), unit);
+  else if constexpr(std::is_integral_v<T>)
+    return Dataset::toNanoseconds(v, unit);
   else
     return Dataset::toNanoseconds(double(v), unit);
 }
@@ -223,11 +226,17 @@ Dataset::TablePtr readTable(
     return {};
   }
 
-  Dataset::TableBuilder b{cols.size()};
-  for(std::size_t k = 0; k < cols.size(); k++)
-    b.setName(k, o.twoD ? "col" + std::to_string(cols[k]) : o.name);
-  b.setRate(recipe.rate > 0. ? recipe.rate : 1.);
-  b.reserve(rows);
+  ColumnarTable table;
+  for(int c : cols)
+  {
+    Dataset::detail::ColumnPlan plan;
+    plan.kind = Dataset::detail::ColumnPlan::Number;
+    plan.integral = o.integral;
+    plan.name = o.twoD ? "col" + std::to_string(c) : o.name;
+    table.addColumn(plan, plan.name, {});
+  }
+  table.setTimeColumn(tc >= 0);
+  table.reserve(rows);
 
   // Blocks of whole rows, about a million values each: the memory stays
   // bounded and the progress moves.
@@ -248,33 +257,50 @@ Dataset::TablePtr readTable(
     const int64_t n = std::min(chunk, end - first);
     serial.yield();
     readRows(o, first, n, buf.data());
-    for(int64_t i = 0; i < n; i++)
+    if(tc >= 0)
     {
-      const T* row = buf.data() + i * o.cols;
-      if(tc >= 0)
+      for(int64_t i = 0; i < n; i++)
       {
-        const auto t = toTime(row[tc], recipe.timeUnit);
-        if(!t)
-        {
-          withoutTime++;
-          continue;
-        }
-        b.time(*t);
+        const auto t = toTime(buf[i * o.cols + tc], Dataset::TimeFormat::of(recipe));
+        table.time().push_back(t.value_or(0));
+        table.timeMissing().push_back(!t);
+        withoutTime += !t;
       }
-      for(std::size_t k = 0; k < cols.size(); k++)
-        b.number(k, double(row[cols[k]]), o.integral);
-      b.endRow();
     }
+    for(std::size_t k = 0; k < cols.size(); k++)
+    {
+      auto& col = table.column(k);
+      const T* cells = buf.data() + cols[k];
+      const std::size_t base = col.flat.size();
+      for(int64_t i = 0; i < n; i++)
+      {
+        const T v = cells[i * o.cols];
+        if constexpr(std::is_integral_v<T>)
+          if(!std::in_range<int32_t>(v))
+            col.wide = true;
+        col.flat.push_back(float(v));
+      }
+      // Kept where float32 does not hold them; past int64, none are
+      if constexpr(std::is_integral_v<T>)
+        ColumnarTable::keepExact(col, base, n, [&](int64_t i) {
+          const T v = cells[i * o.cols];
+          return std::in_range<int64_t>(v) ? int64_t(v) : Dataset::missingInteger;
+        });
+    }
+    table.endBatch(n);
     if(!blockOnly)
       progress.set(first + n - begin, rows);
   }
 
-  if(tc >= 0 && b.rows() == 0 && withoutTime > 0 && !blockOnly)
+  if(tc >= 0 && withoutTime == rows && rows > 0)
   {
+    // A block without a row that has a time: no rows, not an error
+    if(blockOnly)
+      return std::make_shared<Dataset::Table>();
     error = QObject::tr("No cell of column %1 is a time in the chosen unit").arg(tc);
     return {};
   }
-  return b.finalize();
+  return table.finish(recipe.rate > 0. ? recipe.rate : 1., error);
 }
 
 Dataset::TablePtr readFile(
@@ -495,7 +521,8 @@ HDF5Reader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
       buf.resize(std::size_t(count * o->cols));
       readRows(*o, first, count, buf.data());
       for(int64_t i = 0; i < count; i++)
-        if(auto t = toTime(buf[i * o->cols + recipe.timeColumn], recipe.timeUnit))
+        if(auto t = toTime(
+               buf[i * o->cols + recipe.timeColumn], Dataset::TimeFormat::of(recipe)))
         {
           lo = lo ? std::min(*lo, *t) : *t;
           hi = hi ? std::max(*hi, *t) : *t;

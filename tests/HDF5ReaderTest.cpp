@@ -159,6 +159,22 @@ TEST_CASE("an HDF5 dataset of two dimensions reads every column", "[addons][hdf5
     CHECK(reader.timeSpan(fx.path, r) == 4 * 1'000'001);
   }
 
+  SECTION("integers as sample indices, at the recipe's rate")
+  {
+    r.timeColumn = 1;
+    r.timeUnit = Dataset::TimeUnit::SampleIndex;
+    r.rate = 100.;
+    const auto t = read(fx.path, r, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    CHECK(
+        t->time
+        == std::vector<int64_t>{
+            0, 100'000'000, 200'000'000, 300'000'000, 400'000'000});
+    DataReader::HDF5Reader reader;
+    CHECK(reader.timeSpan(fx.path, r) == 400'000'000);
+  }
+
   SECTION("some of them")
   {
     r.columns = {2};
