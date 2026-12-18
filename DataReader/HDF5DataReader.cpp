@@ -1,100 +1,146 @@
 #include "HDF5DataReader.hpp"
 
-#include <ossia/network/common/destination_qualifiers.hpp>
+#include <algorithm>
 
-#include <DataReader/IncludeH5.hpp>
-#include <highfive/boost.hpp>
-#include <highfive/highfive.hpp>
 namespace DataReader
 {
+namespace
+{
+// A window keeps as many rows before the current one as after it: the
+// percentage may go either way.
+constexpr double window_before = 0.5;
+
+bool readable(const HDF5Source& src) noexcept
+{
+  return src.dims.size() == 1 || src.dims.size() == 2;
+}
+}
+
+std::function<void(HDF5_Reader1D&)> HDF5_Reader1D::worker_t::work(message&& m)
+{
+  return std::visit(
+      [](auto&& msg) -> std::function<void(HDF5_Reader1D&)> {
+    using msg_type = std::remove_cvref_t<decltype(msg)>;
+    if constexpr(std::is_same_v<msg_type, HDF5Retire>)
+    {
+      return {};
+    }
+    else if constexpr(std::is_same_v<msg_type, HDF5Open>)
+    {
+      std::shared_ptr<const rows_type> rows;
+      auto src = openHDF5Source(
+          msg.paths.paths->filename, msg.paths.paths->accessor, msg.generation);
+      msg.paths.done();
+      if(src && readable(*src))
+      {
+        auto [first, count] = hdf5Window(*src, 0, sizeof(float), window_before);
+        rows = readHDF5Rows<float>(src, first, count);
+      }
+      return [gen = msg.generation, rows = std::move(rows)](HDF5_Reader1D& self) mutable {
+        if(gen == self.generation)
+          self.install(std::move(rows));
+        else
+          self.retire(std::move(rows));
+      };
+    }
+    else
+    {
+      auto [first, count] = hdf5Window(*msg.source, msg.row, sizeof(float), window_before);
+      std::shared_ptr<const rows_type> rows = readHDF5Rows<float>(msg.source, first, count);
+      return [src = std::move(msg.source), rows = std::move(rows)](HDF5_Reader1D& self) mutable {
+        // Results for a dataset opened since are dropped: the request in
+        // flight, if any, is the new dataset's.
+        if(self.rows && self.rows->source == src)
+        {
+          if(rows)
+            self.install(std::move(rows));
+          else
+            self.window_failed();
+        }
+        else
+        {
+          self.retire(std::move(rows));
+        }
+        self.retire(std::move(src));
+      };
+    }
+  }, std::move(m));
+}
+
+void HDF5_Reader1D::install(std::shared_ptr<const rows_type> r)
+{
+  window_requested = false;
+  std::swap(rows, r);
+  retire(std::move(r));
+}
+
+void HDF5_Reader1D::window_failed() noexcept
+{
+  window_requested = false;
+  retry_wait = hdf5_window_retry_frames;
+}
 
 void HDF5_Reader1D::operator()(halp::tick_musical t)
 {
-  if(!dataset || !dataset->isValid())
+  flush_reload();
+
+  retry_wait = std::max<int64_t>(retry_wait - std::max(t.frames, 0), 0);
+
+  const rows_type* r = rows.get();
+  if(!r)
     return;
 
-  // Time is the first index.
-  // We work proportionally:
-  auto& d = *dataset;
-  std::size_t n_rows = dataset_dims[0];
-  auto idx = std::size_t(this->inputs.percent * n_rows) % n_rows;
+  // Time is the first index; we work proportionally
+  const std::size_t n_rows = r->source->rows();
+  const float p = std::clamp(inputs.percent.value, 0.f, 1.f);
+  const std::size_t idx = std::size_t(p * n_rows) % n_rows;
 
-  thread_local boost::multi_array<double, 1> arr1;
-  thread_local boost::multi_array<double, 2> arr2;
-  thread_local boost::multi_array<double, 3> arr3;
-  thread_local boost::multi_array<double, 4> arr4;
-  thread_local boost::multi_array<double, 5> arr5;
-
-  const auto ndims = dataset_dims.size();
-  thread_local std::vector<std::size_t> offsets;
-  offsets.clear();
-  thread_local std::vector<std::size_t> sizes;
-  sizes.clear();
-
-  // The dataset may hold what HighFive does not convert to numbers, or change
-  // under the file: a read that throws outputs nothing for this tick, and the
-  // execution goes on.
-  try
+  if(!r->whole() && !window_requested && retry_wait == 0)
   {
-    switch(ndims)
+    // Ask for the next window before leaving this one
+    const std::size_t margin = r->count / 4;
+    const bool near_start = r->first > 0 && idx < r->first + margin;
+    const bool near_end
+        = r->first + r->count < n_rows && idx + margin >= r->first + r->count;
+    if((near_start || near_end || !r->contains(idx)) && worker.request)
     {
-      case 2: {
-        offsets = {idx, 0}; // read one row at idx, all columns considered
-        switch(dataset_dims[1])
-        {
-          case 1: {
-            sizes = {1, 1};
-            float a;
-            d.select(offsets, sizes).read(a);
-            outputs.out.value = a;
-            break;
-          }
-          case 2: {
-            sizes = {1, 2};
-            std::array<std::array<float, 2>, 1> a;
-            d.select(offsets, sizes).read(a);
-            outputs.out.value = a[0];
-            break;
-          }
-          case 3: {
-            sizes = {1, 3};
-            std::array<std::array<float, 3>, 1> a;
-            d.select(offsets, sizes).read(a);
-            outputs.out.value = a[0];
-            break;
-          }
-          case 4: {
-            sizes = {1, 4};
-            std::array<std::array<float, 4>, 1> a;
-            d.select(offsets, sizes).read(a);
-            outputs.out.value = a[0];
-            break;
-          }
-          default: {
-            sizes = {1, dataset_dims[1]};
-            std::array<std::vector<float>, 1> a;
-            d.select(offsets, sizes).read(a);
-            // FIXME suboptimal
-            outputs.out.value = std::vector<ossia::value>(a[0].begin(), a[0].end());
-
-            break;
-          }
-        }
-        break;
-      }
-      case 3:
-        // d.select({idx, 0}, {1, 0}).read(arr1);
-        break;
-      case 4:
-        // d.select({idx, 0}, {1, 0}).read(arr3);
-        break;
-      case 5:
-        //d.select({idx, 0}, {1, 0}).read(arr4);
-        break;
+      window_requested = true;
+      worker.request(read_window{r->source, idx});
     }
   }
-  catch(...)
+
+  if(!r->contains(idx))
   {
+    missed++;
+    return;
+  }
+
+  const float* row = r->row(idx);
+  switch(r->columns)
+  {
+    case 1:
+      outputs.out.value = row[0];
+      break;
+    case 2:
+      outputs.out.value = ossia::vec2f{row[0], row[1]};
+      break;
+    case 3:
+      outputs.out.value = ossia::vec3f{row[0], row[1], row[2]};
+      break;
+    case 4:
+      outputs.out.value = ossia::vec4f{row[0], row[1], row[2], row[3]};
+      break;
+    default: {
+      // Written in place when the list has the size of a row. The binding
+      // still copies the list into the outlet, which allocates.
+      auto* list = outputs.out.value.target<std::vector<ossia::value>>();
+      if(list && list->size() == r->columns)
+        for(std::size_t i = 0; i < r->columns; i++)
+          (*list)[i] = row[i];
+      else
+        outputs.out.value = std::vector<ossia::value>(row, row + r->columns);
+      break;
+    }
   }
 }
 }

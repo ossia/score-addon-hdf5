@@ -179,6 +179,7 @@ avnd_score_plugin_add(
 
 
 target_link_libraries(score_addon_hdf5 PUBLIC
+    score_lib_hdf5
     HighFive::HighFive
     ${ossia_hdf5_lib}
 )
@@ -187,8 +188,17 @@ target_link_libraries(score_addon_hdf5 PUBLIC
 # score's tree it is the r8brain target; out of the tree, its static members
 # (r8bbase.cpp) are built into the plug-in: from score's sources for a developer
 # build, from the copy the SDK ships for an SDK build.
+# Its filter caches are globals: exported, they would be the same as those of
+# another plug-in that links its own r8brain (score_plugin_gfx), and be
+# destroyed once per plug-in at exit. They stay local to this one.
 if(TARGET r8brain)
   target_link_libraries(score_addon_hdf5 PRIVATE "$<BUILD_INTERFACE:r8brain>")
+  if(UNIX AND NOT APPLE)
+    get_target_property(_r8b_type r8brain TYPE)
+    if(_r8b_type STREQUAL "STATIC_LIBRARY")
+      target_link_options(score_addon_hdf5 PRIVATE "LINKER:--exclude-libs,libr8brain.a")
+    endif()
+  endif()
 else()
   if(EXISTS "${SCORE_SDK}")
     set(HDF5_R8BRAIN_DIR "${SCORE_SDK}/include/r8brain-free-src")
@@ -203,7 +213,7 @@ else()
   set_source_files_properties("${HDF5_R8BRAIN_DIR}/r8bbase.cpp"
     PROPERTIES
       SKIP_UNITY_BUILD_INCLUSION ON
-      COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>"
+      COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>"
   )
   target_sources(score_addon_hdf5 PRIVATE "${HDF5_R8BRAIN_DIR}/r8bbase.cpp")
   target_include_directories(score_addon_hdf5 SYSTEM PRIVATE "${HDF5_R8BRAIN_DIR}")
@@ -215,26 +225,20 @@ avnd_score_plugin_finalize(
 )
 
 if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
-  # The readers driven the way the executor drives them, on files with an
-  # empty dataset and datasets HighFive cannot read into numbers; the Dataset
-  # reader on datasets of one and two dimensions and on files it cannot read.
+  # The Dataset reader on datasets of one and two dimensions and on files it
+  # cannot read.
   score_add_test(score_addon_hdf5_reader_test
     SOURCES
       tests/HDF5ReaderTest.cpp
-      DataReader/HDF5Ports.cpp
-      DataReader/HDF5DataReader.cpp
-      DataReader/HDF5Texture.cpp
       DataReader/HDF5Reader.cpp
     PLUGINS
       score_plugin_dataset
       score_lib_hdf5
     LIBS
-      score_lib_state
       HighFive::HighFive
       ${ossia_hdf5_lib})
   target_include_directories(score_addon_hdf5_reader_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${SCORE_ROOT_SOURCE_DIR}/3rdparty/avendish/include")
+    "${CMAKE_CURRENT_SOURCE_DIR}")
 
   # The Dataset reader on several files from several threads at once, as the
   # task pool runs it: on the add-on's HDF5 with the path of an HDF5 that is
@@ -297,6 +301,46 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
   target_include_directories(score_addon_xlsx_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}")
 
+  # The HDF5 objects with their worker run by the test, in the order it
+  # chooses. Their sources are built into the test with UBSan's pointer and
+  # float-to-integer checks trapping, where the compiler has them: no runtime
+  # library is needed, undefined arithmetic ends the test.
+  score_add_test(score_addon_hdf5_objects_test
+    SOURCES
+      tests/HDF5ObjectsTest.cpp
+      DataReader/HDF5Ports.cpp
+      DataReader/HDF5Audio.cpp
+      DataReader/HDF5Texture.cpp
+    PLUGINS
+      score_plugin_avnd
+      score_lib_hdf5
+    LIBS
+      HighFive::HighFive
+      ${ossia_hdf5_lib})
+  target_include_directories(score_addon_hdf5_objects_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
+    "${SCORE_ROOT_SOURCE_DIR}/3rdparty/avendish/include")
+  target_compile_definitions(score_addon_hdf5_objects_test PRIVATE
+    SCORE_ADDON_HDF5_STATIC_DEFINE)
+  if(TARGET r8brain)
+    target_link_libraries(score_addon_hdf5_objects_test PRIVATE r8brain)
+  else()
+    target_sources(score_addon_hdf5_objects_test PRIVATE "${HDF5_R8BRAIN_DIR}/r8bbase.cpp")
+    target_include_directories(score_addon_hdf5_objects_test SYSTEM PRIVATE "${HDF5_R8BRAIN_DIR}")
+  endif()
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_FLAGS
+    "-fsanitize=pointer-overflow,float-cast-overflow -fsanitize-trap=pointer-overflow,float-cast-overflow")
+  check_cxx_source_compiles("int main() { return 0; }" SCORE_HDF5_UBSAN_TRAP)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(SCORE_HDF5_UBSAN_TRAP)
+    set(_ubsan_trap
+      -fsanitize=pointer-overflow,float-cast-overflow
+      -fsanitize-trap=pointer-overflow,float-cast-overflow)
+    target_compile_options(score_addon_hdf5_objects_test PRIVATE ${_ubsan_trap})
+    target_link_options(score_addon_hdf5_objects_test PRIVATE ${_ubsan_trap})
+  endif()
+
   # .csv, .xlsx and .h5 dropped through score's drop handlers, with this
   # add-on loaded as a plug-in from <build>/plugins: needs the dynamic plug-ins.
   if(NOT SCORE_STATIC_PLUGINS)
@@ -312,5 +356,26 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
     target_include_directories(score_addon_xlsx_drop_test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}" "${SCORE_ROOT_SOURCE_DIR}/tests/fixtures")
     add_dependencies(score_addon_xlsx_drop_test score_addon_datareader)
+
+    # The HDF5 processes through score's avnd binding, with this add-on loaded
+    # as a plug-in: what the execution thread does once a dataset is loaded.
+    score_add_test(score_addon_hdf5_exec_test
+      APP
+      SOURCES
+        tests/HDF5ExecTest.cpp
+      PLUGINS
+        score_lib_process score_plugin_scenario score_plugin_engine
+        score_plugin_dataflow score_plugin_avnd score_addon_hdf5
+      LIBS
+        HighFive::HighFive
+        ${ossia_hdf5_lib}
+        ${CMAKE_DL_LIBS})
+    target_include_directories(score_addon_hdf5_exec_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${SCORE_ROOT_SOURCE_DIR}/tests/fixtures"
+      "${SCORE_ROOT_SOURCE_DIR}/tests/unit"
+      "${SCORE_ROOT_SOURCE_DIR}/3rdparty/avendish/include")
+    # The HDF5 entry points it counts are interposed from the executable.
+    set_target_properties(score_addon_hdf5_exec_test PROPERTIES ENABLE_EXPORTS ON)
   endif()
 endif()
