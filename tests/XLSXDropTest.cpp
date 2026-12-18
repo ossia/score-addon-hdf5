@@ -509,3 +509,80 @@ TEST_CASE("an .h5 drops as a Dataset of all the columns of a dataset", "[addons]
     }
   });
 }
+
+TEST_CASE("a NetCDF file drops as a Dataset of a variable and its time", "[addons][netcdf][drop][app]")
+{
+  score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
+    auto* doc = score::test::new_document(ctx);
+    REQUIRE(doc);
+    noImportDialog(ctx);
+    Folder folder;
+    auto copy = [&](const char* name) {
+      const QString path = folder.dir.filePath(name);
+      REQUIRE(QFile::copy(QStringLiteral(NETCDF_FIXTURES "/") + name, path));
+      return path;
+    };
+
+    SECTION("one variable: read without asking, its dates as the time")
+    {
+      const auto file = copy("epoch.nc");
+      DialogAnswer none{[](QWidget& w) { w.close(); }};
+      const auto res = drop(*doc, file);
+      CHECK_FALSE(none.asked);
+      CHECK(res.drops == 1);
+      REQUIRE(res.dataset);
+      CHECK(res.dataset->recipe().format == "netcdf");
+      CHECK(res.dataset->recipe().sheetOrDataset == "/v");
+      CHECK(res.dataset->recipe().timeColumn == 0);
+      const auto t = table(res);
+      CHECK(names(*t) == std::vector<std::string>{"v"});
+      REQUIRE(t->rows == 3);
+      CHECK(t->time.size() == 3);
+      CHECK(values(*t, 0) == std::vector<ossia::value>{0.5f, 1.5f, 2.5f});
+    }
+
+    SECTION("several: the one picked")
+    {
+      const auto file = copy("weather.nc");
+      QStringList offered;
+      DialogAnswer answer{[&](QWidget& w) {
+        auto* d = expectDialog<Dataset::ImportDialog>(w);
+        if(!d)
+          return;
+        if(auto* part = d->findChild<QComboBox*>("part"))
+        {
+          offered = items(*part);
+          part->setCurrentIndex(part->findText("/wind"));
+          d->accept();
+        }
+        else
+          d->reject();
+      }};
+      const auto res = drop(*doc, file);
+      CHECK(answer.asked);
+      CHECK(offered == QStringList{"/count", "/sub/pressure", "/temp", "/wind"});
+      REQUIRE(res.dataset);
+      CHECK(res.dataset->recipe().sheetOrDataset == "/wind");
+      const auto t = table(res);
+      CHECK(names(*t) == std::vector<std::string>{"wind_0", "wind_1", "wind_2"});
+      CHECK(t->time.size() == 6);
+      CHECK(t->columns[1].nonFinite == 1);
+    }
+
+    SECTION("NetCDF-3: an error, no drop")
+    {
+      const auto file = copy("classic.nc");
+      QString message;
+      DialogAnswer answer{[&](QWidget& w) {
+        if(auto* box = expectDialog<QMessageBox>(w))
+        {
+          message = box->text();
+          box->close();
+        }
+      }};
+      CHECK(drop(*doc, file).drops == 0);
+      CHECK(answer.asked);
+      CHECK(message.contains(u"NetCDF-3"));
+    }
+  });
+}

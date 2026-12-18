@@ -1,0 +1,416 @@
+// The NetCDF-4 reader on files written by the netCDF library (tests/data, made
+// by generate_netcdf.py there): variables and their coordinates, the CF
+// conventions, CF time units, and the files it refuses.
+
+#include <DataReader/NetCDFReader.hpp>
+
+#include "NetCDFTestFile.hpp"
+
+#include <ossia/math/safe_math.hpp>
+
+#include <QFile>
+#include <QTemporaryDir>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+using namespace DataReader;
+
+namespace
+{
+QString fixture(const char* name)
+{
+  return QStringLiteral(NETCDF_FIXTURES "/") + QString::fromUtf8(name);
+}
+
+Dataset::TablePtr read(const QString& path, Dataset::Recipe r, QString& error)
+{
+  NetCDFReader reader;
+  r.format = reader.format();
+  Dataset::Progress progress;
+  return reader.read(path, r, progress, error);
+}
+
+//! Numbers of a column, NaN as -999
+std::vector<float> column(const Dataset::Table& t, std::size_t c)
+{
+  REQUIRE(t.columns[c].storage == Dataset::Storage::Numeric);
+  std::vector<float> res;
+  for(int64_t r = 0; r < t.rows; r++)
+  {
+    const float f = t.numeric(c, r)[0];
+    res.push_back(ossia::safe_isnan(f) ? -999.f : f);
+  }
+  return res;
+}
+
+constexpr int64_t hour = 3'600'000'000'000;
+// 2024-01-01T00:00:00Z
+constexpr int64_t t2024 = 1'704'067'200'000'000'000;
+}
+
+TEST_CASE("CF time units", "[addons][netcdf]")
+{
+  auto u = parseCFTimeUnit("hours since 2024-01-01 00:00:00", "standard");
+  REQUIRE(u);
+  CHECK(u->unitNs == hour);
+  CHECK(u->epochNs == t2024);
+
+  u = parseCFTimeUnit("days since 1970-1-1", "");
+  REQUIRE(u);
+  CHECK(u->unitNs == 24 * hour);
+  CHECK(u->epochNs == 0);
+
+  u = parseCFTimeUnit("seconds since 1970-01-01T00:00:10Z", "proleptic_gregorian");
+  REQUIRE(u);
+  CHECK(u->epochNs == 10'000'000'000);
+  u = parseCFTimeUnit("minutes since 2024-01-01 01:00:00 +01:00", "Gregorian");
+  REQUIRE(u);
+  CHECK(u->epochNs == t2024);
+  u = parseCFTimeUnit("milliseconds since 2024-01-01 00:00:00.5 UTC", "gregorian");
+  REQUIRE(u);
+  CHECK(u->epochNs == t2024 + 500'000'000);
+
+  // Other calendars, and what is not a time
+  CHECK_FALSE(parseCFTimeUnit("days since 2000-01-01", "noleap"));
+  CHECK_FALSE(parseCFTimeUnit("days since 2000-01-01", "360_day"));
+  CHECK_FALSE(parseCFTimeUnit("m/s", ""));
+  CHECK_FALSE(parseCFTimeUnit("furlongs since 2000-01-01", ""));
+  CHECK_FALSE(parseCFTimeUnit("days since yesterday", ""));
+}
+
+TEST_CASE("NetCDF variables: coordinates are not listed", "[addons][netcdf]")
+{
+  QString error;
+  CHECK(
+      listNetCDFVariables(fixture("weather.nc"), error)
+      == std::vector<QString>{"/count", "/sub/pressure", "/temp", "/wind"});
+
+  NetCDFReader reader;
+  CHECK(reader.extensions().contains("nc"));
+  auto p = reader.probe(fixture("weather.nc"), error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  CHECK(p->suggested.format == "netcdf");
+  CHECK(p->parts.size() == 4);
+  CHECK(p->suggested.sheetOrDataset == "/count");
+  // The time coordinate first, a date: the time column, without asking
+  REQUIRE(p->names.size() == 2);
+  CHECK(p->names[0] == "time");
+  CHECK(p->names[1] == "count");
+  CHECK(p->preview[1][0] == "2024-01-01T01:00:00Z");
+  CHECK(p->suggested.timeColumn == 0);
+  CHECK(p->suggested.timeUnit == Dataset::TimeUnit::EpochNanoseconds);
+  CHECK_FALSE(p->timeUnitAmbiguous);
+
+  Dataset::Recipe hint;
+  hint.sheetOrDataset = "/wind";
+  p = reader.reprobe(fixture("weather.nc"), hint, error);
+  REQUIRE(p);
+  CHECK(p->suggested.sheetOrDataset == "/wind");
+  CHECK(p->names == std::vector<std::string>{"time", "wind_0 (m/s)", "wind_1 (m/s)", "wind_2 (m/s)"});
+}
+
+TEST_CASE("NetCDF: scale, offset, fill value and valid range", "[addons][netcdf]")
+{
+  QString error;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/temp";
+  r.timeColumn = 0;
+  auto t = read(fixture("weather.nc"), r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->valid());
+  REQUIRE(t->rows == 6);
+  // Hours since 2024-01-01: dates
+  REQUIRE(t->time.size() == 6);
+  CHECK(t->time[0] == t2024);
+  CHECK(t->time[5] == t2024 + 5 * hour);
+  REQUIRE(t->columns.size() == 1);
+  CHECK(t->columns[0].name == "temp");
+  CHECK(t->columns[0].unit == "degC");
+  CHECK(t->columns[0].type == ossia::val_type::FLOAT);
+  // 0, 100, fill, 250, 500, 30000 (beyond the valid range) packed by 0.01 + 20
+  const auto v = column(*t, 0);
+  REQUIRE(v.size() == 6);
+  CHECK(v[0] == 20.f);
+  CHECK(std::abs(v[1] - 21.f) < 1e-5f);
+  CHECK(v[2] == -999.f);
+  CHECK(std::abs(v[3] - 22.5f) < 1e-5f);
+  CHECK(v[4] == 25.f);
+  CHECK(v[5] == -999.f);
+  CHECK(t->columns[0].nonFinite == 2);
+
+  NetCDFReader reader;
+  CHECK(reader.timeSpan(fixture("weather.nc"), r) == 5 * hour);
+}
+
+TEST_CASE("NetCDF: two dimensions, missing_value and valid_min", "[addons][netcdf]")
+{
+  QString error;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/wind";
+  r.timeColumn = 0;
+  auto t = read(fixture("weather.nc"), r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->columns.size() == 3);
+  CHECK(t->columns[1].name == "wind_1");
+  CHECK(t->columns[1].unit == "m/s");
+  CHECK(column(*t, 0) == std::vector<float>{0.f, 1.f, 2.f, 3.f, 4.f, 5.f});
+  CHECK(column(*t, 1) == std::vector<float>{0.5f, 1.5f, 2.5f, 3.5f, -999.f, 5.5f});
+  CHECK(column(*t, 2) == std::vector<float>(6, -999.f));
+
+  // Integers stay integers; a group's variable finds its coordinate above
+  r.sheetOrDataset = "/count";
+  t = read(fixture("weather.nc"), r, error);
+  REQUIRE(t);
+  CHECK(t->columns[0].type == ossia::val_type::INT);
+  CHECK(t->value(0, 3) == ossia::value{30});
+  r.sheetOrDataset = "/sub/pressure";
+  t = read(fixture("weather.nc"), r, error);
+  REQUIRE(t);
+  CHECK(t->time.size() == 6);
+  CHECK(t->columns[0].unit == "hPa");
+  CHECK(column(*t, 0)[5] == 1005.f);
+
+  // Columns chosen, the coordinate among them as text, no time
+  r.sheetOrDataset = "/wind";
+  r.timeColumn = -1;
+  r.columns = {0, 2};
+  r.rate = 2.;
+  t = read(fixture("weather.nc"), r, error);
+  REQUIRE(t);
+  CHECK(t->time.empty());
+  REQUIRE(t->columns.size() == 2);
+  CHECK(t->columns[0].name == "time");
+  CHECK(t->any(0, 2) == ossia::value{std::string("2024-01-01T02:00:00Z")});
+  CHECK(t->columns[1].name == "wind_1");
+}
+
+TEST_CASE("NetCDF: exact integer epochs, other calendars, files it refuses", "[addons][netcdf]")
+{
+  QString error;
+  Dataset::Recipe r;
+  r.timeColumn = 0;
+  auto t = read(fixture("epoch.nc"), r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->time.size() == 3);
+  CHECK(t->time[0] == 1'700'000'000'000'000'000);
+  CHECK(t->time[2] - t->time[0] == 20'000'000'000);
+
+  // A calendar of 365 days: numbers, not dates
+  NetCDFReader reader;
+  auto p = reader.probe(fixture("noleap.nc"), error);
+  REQUIRE(p);
+  CHECK(p->names[0] == "time (days since 2000-01-01)");
+  CHECK(p->preview[1][0] == "31");
+  r = {};
+  r.timeColumn = 0;
+  r.timeUnit = Dataset::TimeUnit::Seconds;
+  t = read(fixture("noleap.nc"), r, error);
+  REQUIRE(t);
+  CHECK(t->time[1] == 31'000'000'000);
+
+  // NetCDF-3: a clear error
+  error.clear();
+  CHECK_FALSE(reader.probe(fixture("classic.nc"), error));
+  CHECK(error.contains("NetCDF-3"));
+  error.clear();
+  CHECK_FALSE(read(fixture("classic.nc"), {}, error));
+  CHECK(error.contains("NetCDF-3"));
+
+  // Not a variable of the file, a variable of three dimensions
+  r = {};
+  r.sheetOrDataset = "/nothing";
+  error.clear();
+  CHECK_FALSE(read(fixture("weather.nc"), r, error));
+  CHECK_FALSE(error.isEmpty());
+  r.sheetOrDataset = "/field";
+  error.clear();
+  CHECK_FALSE(read(fixture("weather.nc"), r, error));
+  CHECK(error.contains("3 dimensions"));
+}
+
+TEST_CASE("NetCDF: truncated and damaged files are errors", "[addons][netcdf]")
+{
+  QFile in{fixture("weather.nc")};
+  REQUIRE(in.open(QIODevice::ReadOnly));
+  const QByteArray good = in.readAll();
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("damaged.nc");
+
+  auto write = [&](const QByteArray& bytes) {
+    QFile out{path};
+    REQUIRE(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    REQUIRE(out.write(bytes) == bytes.size());
+  };
+
+  NetCDFReader reader;
+  int failures = 0;
+  for(qsizetype len = 0; len < good.size(); len += 1 + good.size() / 41)
+  {
+    write(good.left(len));
+    QString error;
+    Dataset::Recipe r;
+    r.sheetOrDataset = "/wind";
+    r.timeColumn = 0;
+    Dataset::Progress progress;
+    auto t = reader.read(path, r, progress, error);
+    if(!t)
+    {
+      CHECK_FALSE(error.isEmpty());
+      failures++;
+    }
+    reader.probe(path, error);
+  }
+  CHECK(failures > 0);
+
+  QByteArray bad = good;
+  for(qsizetype i = 0; i < good.size(); i += 1 + good.size() / 97)
+  {
+    bad[i] = char(bad[i] ^ 0x5a);
+    write(bad);
+    QString error;
+    Dataset::Progress progress;
+    auto t = reader.read(path, {}, progress, error);
+    CHECK((t || !error.isEmpty()));
+    bad[i] = good[i];
+  }
+}
+
+TEST_CASE("NetCDF: attributes in UTF-8, as h5netcdf and xarray write them", "[addons][netcdf]")
+{
+  // HDF5 converts no text between ASCII and UTF-8: the units, the calendar
+  // and the dimension scales were not read from such files
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("utf8.nc");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    auto t = f.createDataSet("/time", std::vector<double>{0, 1, 2});
+    t.createAttribute<std::string>("units", std::string("hours since 2024-01-01"));
+    t.createAttribute<std::string>("calendar", std::string("proleptic_gregorian"));
+    auto v = f.createDataSet("/v", std::vector<float>{1.5f, 2.5f, 3.5f});
+    v.createAttribute<std::string>("units", std::string("°C"));
+    DataReader::test::attachScale(f, v, t, "/time", 1);
+  }
+  QString error;
+  CHECK(listNetCDFVariables(path, error) == std::vector<QString>{"/v"});
+
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/v";
+  r.timeColumn = 0;
+  auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->rows == 3);
+  CHECK(t->time[0] == t2024);
+  CHECK(t->time[2] == t2024 + 2 * hour);
+  REQUIRE(t->columns.size() == 1);
+  CHECK(t->columns[0].unit == "°C");
+}
+
+// A variable of two columns along a time coordinate: its first column, used
+// as the time, is not in time order (10000 values a millisecond apart, the
+// middle one at 100 s), the coordinate is. The span of either is that of the
+// table read.
+TEST_CASE("NetCDF: the time span of a column not in time order", "[addons][netcdf]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("unsorted.nc");
+  constexpr int64_t n = 10000;
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    std::vector<double> times(n);
+    std::vector<std::vector<double>> rows(n, std::vector<double>(2));
+    for(int64_t i = 0; i < n; i++)
+    {
+      times[i] = double(i);
+      rows[i][0] = i == n / 2 ? 100. : double(i) * 0.001;
+      rows[i][1] = double(i);
+    }
+    auto time = f.createDataSet("/time", times);
+    auto var = f.createDataSet("/v", rows);
+    test::attachScale(f, var, time, "/time", 2);
+  }
+  NetCDFReader reader;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/v";
+  r.timeUnit = Dataset::TimeUnit::Seconds;
+  for(const auto& [column, span] : {std::pair{1, int64_t(100'000'000'000)},
+                                    std::pair{0, int64_t(n - 1) * 1'000'000'000}})
+  {
+    INFO("time column " << column);
+    r.timeColumn = column;
+    QString error;
+    const auto t = read(path, r, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    REQUIRE(t->time.size() == std::size_t(n));
+    const auto [lo, hi] = std::minmax_element(t->time.begin(), t->time.end());
+    CHECK(*hi - *lo == span);
+    CHECK(reader.timeSpan(path, r) == std::optional<int64_t>{span});
+  }
+}
+
+// Two times that each fit in int64 nanoseconds can be more than 2^63 apart:
+// the span is not known rather than wrapped around.
+TEST_CASE("NetCDF: the time span of times further apart than int64 holds", "[addons][netcdf]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("far.nc");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet(
+        "/v", std::vector<std::vector<int64_t>>{
+                  {1, -5'000'000'000'000'000'000}, {2, 5'000'000'000'000'000'000}});
+  }
+  NetCDFReader reader;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/v";
+  r.timeColumn = 1;
+  r.timeUnit = Dataset::TimeUnit::Nanoseconds;
+  CHECK_FALSE(reader.timeSpan(path, r));
+}
+
+TEST_CASE("NetCDF: a column of integers as the time is exact", "[addons][netcdf]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("int64time.nc");
+  // Nanoseconds that a double does not tell apart
+  constexpr int64_t base = 1'700'000'000'000'000'000;
+  const std::vector<int64_t> stamps{base + 3, base, base + 1};
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    std::vector<std::vector<int64_t>> rows;
+    for(std::size_t i = 0; i < stamps.size(); i++)
+      rows.push_back({int64_t(i), stamps[i]});
+    f.createDataSet("/v", rows);
+    f.createDataSet("/stamps", stamps);
+  }
+  NetCDFReader reader;
+  Dataset::Recipe r;
+  r.timeUnit = Dataset::TimeUnit::EpochNanoseconds;
+  for(const auto& [variable, column] : {std::pair{"/v", 1}, std::pair{"/stamps", 0}})
+  {
+    INFO(variable);
+    r.sheetOrDataset = variable;
+    r.timeColumn = column;
+    QString error;
+    const auto t = read(path, r, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    CHECK(std::vector<int64_t>(t->time.begin(), t->time.end())
+          == std::vector<int64_t>{base, base + 1, base + 3});
+    CHECK(reader.timeSpan(path, r) == std::optional<int64_t>{3});
+  }
+}

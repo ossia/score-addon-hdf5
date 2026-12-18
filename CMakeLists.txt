@@ -115,6 +115,8 @@ if(TARGET score_plugin_dataset)
   add_library(score_addon_datareader
       DataReader/HDF5Reader.hpp
       DataReader/HDF5Reader.cpp
+      DataReader/NetCDFReader.hpp
+      DataReader/NetCDFReader.cpp
       DataReader/XLSXReader.hpp
       DataReader/XLSXReader.cpp
 
@@ -240,6 +242,23 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
   target_include_directories(score_addon_hdf5_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}")
 
+  # The NetCDF-4 reader on files written by the netCDF library: coordinates,
+  # CF attributes and time units, NetCDF-3 and damaged files refused.
+  score_add_test(score_addon_netcdf_reader_test
+    SOURCES
+      tests/NetCDFReaderTest.cpp
+      DataReader/NetCDFReader.cpp
+    PLUGINS
+      score_plugin_dataset
+      score_lib_hdf5
+    LIBS
+      HighFive::HighFive
+      ${ossia_hdf5_lib})
+  target_include_directories(score_addon_netcdf_reader_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_definitions(score_addon_netcdf_reader_test PRIVATE
+    NETCDF_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+
   # The Dataset reader on several files from several threads at once, as the
   # task pool runs it: on the add-on's HDF5 with the path of an HDF5 that is
   # not thread-safe forced...
@@ -355,6 +374,8 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
         ${ossia_hdf5_lib})
     target_include_directories(score_addon_xlsx_drop_test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}" "${SCORE_ROOT_SOURCE_DIR}/tests/fixtures")
+    target_compile_definitions(score_addon_xlsx_drop_test PRIVATE
+      NETCDF_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_dependencies(score_addon_xlsx_drop_test score_addon_datareader)
 
     # The HDF5 processes through score's avnd binding, with this add-on loaded
