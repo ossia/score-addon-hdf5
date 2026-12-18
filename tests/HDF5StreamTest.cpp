@@ -1,4 +1,4 @@
-// HDF5 datasets larger than the memory budget: indexed
+// HDF5 datasets and NetCDF-4 variables larger than the memory budget: indexed
 // in one pass, then read back by blocks of rows. What a range reads is what
 // the file read whole holds; a large file plays through the Dataset node with
 // every row at its sample. Large files are written in the build tree and
@@ -7,11 +7,14 @@
 #include <DataReader/HDF5Reader.hpp>
 #include <DataReader/HDF5Serial.hpp>
 #include <DataReader/IncludeH5.hpp>
+#include <DataReader/NetCDFReader.hpp>
 #include <highfive/highfive.hpp>
 #include <H5Zdevelop.h>
 
 #include <QFileInfo>
 #include <QTemporaryDir>
+
+#include "NetCDFTestFile.hpp"
 
 #include <StreamHarness.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -29,6 +32,11 @@ namespace
 QString scratchDir()
 {
   return QStringLiteral(HDF5_STREAM_SCRATCH);
+}
+
+QString fixture(const char* name)
+{
+  return QStringLiteral(NETCDF_FIXTURES "/") + QString::fromUtf8(name);
 }
 
 // The generated data. Row r: time r ms, x = r % 100000, y = r % 977 - 400.
@@ -75,6 +83,44 @@ void writeHDF5(const QString& path, int64_t rows)
     ds.select({std::size_t(first), 0}, {std::size_t(n), std::size_t(3)})
         .write_raw(buf.data());
   }
+}
+
+/**
+ * A NetCDF-4 file as the netCDF library lays it out: /time, int64
+ * "milliseconds since 1970-01-01", a dimension scale; /v, int32 [rows × 2],
+ * (x, y), whose first dimension it indexes.
+ */
+void writeNetCDF(const QString& path, int64_t rows)
+{
+  HDF5Serial serial;
+  HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+  auto t = f.createDataSet<int64_t>("/time", HighFive::DataSpace({std::size_t(rows)}));
+  t.createAttribute<std::string>("units", std::string("milliseconds since 1970-01-01"));
+  auto v = f.createDataSet<int32_t>(
+      "/v", HighFive::DataSpace({std::size_t(rows), std::size_t(2)}));
+
+  constexpr int64_t chunk = 1 << 20;
+  std::vector<int64_t> tb;
+  std::vector<int32_t> vb;
+  tb.reserve(chunk);
+  vb.reserve(chunk * 2);
+  for(int64_t first = 0; first < rows; first += chunk)
+  {
+    const int64_t n = std::min(chunk, rows - first);
+    tb.clear();
+    vb.clear();
+    for(int64_t r = first; r < first + n; r++)
+    {
+      tb.push_back(r);
+      vb.push_back(int32_t(xOf(r)));
+      vb.push_back(int32_t(yOf(r)));
+    }
+    t.select({std::size_t(first)}, {std::size_t(n)}).write_raw(tb.data());
+    v.select({std::size_t(first), 0}, {std::size_t(n), std::size_t(2)})
+        .write_raw(vb.data());
+  }
+
+  DataReader::test::attachScale(f, v, t, "/time", 2);
 }
 
 template <typename R>
@@ -286,8 +332,54 @@ TEST_CASE("HDF5 stream: a dataset streamed reads as it loads", "[addons][hdf5][s
   CHECK(error.contains(QStringLiteral("time order")));
 }
 
+TEST_CASE("NetCDF stream: a variable streamed reads as it loads", "[addons][netcdf][stream]")
+{
+  NetCDFReader reader;
+  reader.blockRows = 2;
+
+  // Coordinate in CF hours as the time; packed, filled and out of range
+  // values; two dimensions with missing_value and valid_min
+  for(const char* var : {"/temp", "/wind", "/count"})
+  {
+    INFO(var);
+    Recipe r;
+    r.sheetOrDataset = QString::fromUtf8(var);
+    r.timeColumn = 0;
+    auto s = sameAsFull(reader, fixture("weather.nc"), r);
+    CHECK(s->schema.rows == 6);
+  }
+
+  // No time column: the coordinate is a column of ISO 8601 dates
+  Recipe wind;
+  wind.sheetOrDataset = QStringLiteral("/wind");
+  wind.timeColumn = -1;
+  wind.rate = 1.;
+  auto s = sameAsFull(reader, fixture("weather.nc"), wind);
+  REQUIRE(s->schema.columns.size() == 4);
+  CHECK(s->schema.columns[0].storage == Storage::Generic);
+  wind.format = reader.format();
+  CHECK(reader.memoryEstimate(fixture("weather.nc"), wind)
+        == 6 * int64_t(sizeof(ossia::value) + 3 * 4));
+
+  // Exact integer epochs, in a block of 3 rows and another
+  Recipe epoch;
+  epoch.sheetOrDataset = QStringLiteral("/v");
+  epoch.timeColumn = 0;
+  reader.blockRows = 3;
+  sameAsFull(reader, fixture("epoch.nc"), epoch);
+
+  // NetCDF-3 is refused, as when read whole
+  Progress p;
+  QString error;
+  Recipe classic;
+  classic.format = reader.format();
+  CHECK(!reader.openStream(fixture("classic.nc"), classic, p, error));
+  CHECK(error.contains(QStringLiteral("NetCDF-3")));
+}
+
 TEST_CASE(
-    "HDF5 stream: a large file plays from its file", "[addons][hdf5][stream][large]")
+    "HDF5 / NetCDF stream: large files play from their file",
+    "[addons][hdf5][netcdf][stream][large]")
 {
   QTemporaryDir dir{scratchDir() + QStringLiteral("/hdf5-stream-XXXXXX")};
   REQUIRE(dir.isValid());
@@ -316,6 +408,35 @@ TEST_CASE(
     REQUIRE(s->schema.rows == rows);
     CHECK(s->schema.time.back() == (rows - 1) * 1'000'000);
     playThrough(StreamWindow::create(s, 1024), "HDF5", rows, &generatedRow);
+    s.reset();
+    QFile::remove(path);
+  }
+
+  SECTION("NetCDF: 10 M rows of a CF time and 2 int32, 160 MB")
+  {
+    constexpr int64_t rows = 10'000'000;
+    const QString path = dir.filePath(QStringLiteral("big.nc"));
+    writeNetCDF(path, rows);
+    NetCDFReader reader;
+    Recipe r;
+    r.format = reader.format();
+    r.sheetOrDataset = QStringLiteral("/v");
+    r.timeColumn = 0;
+    CHECK(reader.memoryEstimate(path, r) == rows * 16);
+    Progress p;
+    QString error;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto s = reader.openStream(path, r, p, error);
+    const double indexing = seconds(std::chrono::steady_clock::now() - t0);
+    INFO(error.toStdString());
+    REQUIRE(s);
+    std::printf(
+        "NetCDF: %.0f MB indexed in %.2f s\n", double(QFileInfo{path}.size()) / 1e6,
+        indexing);
+    REQUIRE(s->schema.rows == rows);
+    REQUIRE(s->schema.columns.size() == 2);
+    CHECK(s->schema.time.back() == (rows - 1) * 1'000'000);
+    playThrough(StreamWindow::create(s, 1024), "NetCDF", rows, &generatedRow);
     s.reset();
     QFile::remove(path);
   }
