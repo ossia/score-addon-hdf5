@@ -1,4 +1,6 @@
 #pragma once
+#include <score_lib_hdf5_export.h>
+
 #include <cstdint>
 
 namespace DataReader
@@ -11,7 +13,7 @@ namespace DataReader
  * that no two threads may touch at once. Checked against the headers built
  * with and the library loaded at run time.
  */
-bool hdf5IsThreadSafe() noexcept;
+SCORE_LIB_HDF5_EXPORT bool hdf5IsThreadSafe() noexcept;
 
 /**
  * @brief Runs the HDF5 work of the Dataset readers one thread at a time,
@@ -20,12 +22,16 @@ bool hdf5IsThreadSafe() noexcept;
  * Every HighFive object, the files included, must be created and destroyed
  * while a HDF5Serial is held.
  *
- * Only the readers take it: they run on the task pool, and probes on the GUI
- * thread. It is not for the execution thread. Waiters are served in order, so
+ * One lock for the process: it lives in score_lib_hdf5, which the Dataset
+ * readers and the HDF5 processes share.
+ *
+ * Only the readers and the workers of the HDF5 processes take it: they run on
+ * the task pool, and probes on the GUI thread. It is never taken on the
+ * execution or render thread. Waiters are served in order, so
  * a long read that calls yield() between its blocks keeps the wait of a probe
  * to about one block.
  */
-class HDF5Serial
+class SCORE_LIB_HDF5_EXPORT HDF5Serial
 {
 public:
   HDF5Serial() noexcept;
@@ -49,6 +55,6 @@ struct HDF5SerialStats
   //! Most threads seen holding it at once.
   int maxHolders{};
 };
-HDF5SerialStats hdf5SerialStats() noexcept;
+SCORE_LIB_HDF5_EXPORT HDF5SerialStats hdf5SerialStats() noexcept;
 }
 }

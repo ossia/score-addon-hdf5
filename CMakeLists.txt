@@ -82,14 +82,41 @@ elseif(TARGET hdf5::hdf5)
   set(ossia_hdf5_lib hdf5::hdf5)
 endif()
 
+# The lock that keeps a non thread-safe HDF5 to one thread at a time is
+# process-wide: one copy for both plug-ins below, thus a shared library with
+# dynamic plug-ins.
+if(SCORE_DYNAMIC_PLUGINS)
+  add_library(score_lib_hdf5 SHARED)
+else()
+  add_library(score_lib_hdf5 STATIC)
+endif()
+target_sources(score_lib_hdf5 PRIVATE
+    DataReader/HDF5Serial.hpp
+    DataReader/HDF5Serial.cpp
+)
+# With system libraries HDF5 is found inside HighFive's folder: its targets
+# come through HighFive's, and ossia_hdf5_lib is empty
+target_link_libraries(score_lib_hdf5 PUBLIC HighFive::HighFive ${ossia_hdf5_lib})
+target_include_directories(score_lib_hdf5 PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>")
+# Neither Qt nor score: not score's precompiled header either
+set_target_properties(score_lib_hdf5 PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  SCORE_CUSTOM_PCH 1)
+if(COMMAND setup_score_library)
+  setup_score_library(score_lib_hdf5)
+else()
+  include(GenerateExportHeader)
+  generate_export_header(score_lib_hdf5)
+endif()
+
 # The readers of .xlsx / .xlsm workbooks and HDF5 files for the Dataset
 # process: a file dropped on the timeline becomes a Dataset.
 if(TARGET score_plugin_dataset)
   add_library(score_addon_datareader
       DataReader/HDF5Reader.hpp
       DataReader/HDF5Reader.cpp
-      DataReader/HDF5Serial.hpp
-      DataReader/HDF5Serial.cpp
       DataReader/XLSXReader.hpp
       DataReader/XLSXReader.cpp
 
@@ -101,6 +128,7 @@ if(TARGET score_plugin_dataset)
 
   target_link_libraries(score_addon_datareader PUBLIC
       score_plugin_dataset
+      score_lib_hdf5
       ${ossia_hdf5_lib}
       HighFive::HighFive
   )
@@ -199,9 +227,9 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
       DataReader/HDF5DataReader.cpp
       DataReader/HDF5Texture.cpp
       DataReader/HDF5Reader.cpp
-      DataReader/HDF5Serial.cpp
     PLUGINS
       score_plugin_dataset
+      score_lib_hdf5
     LIBS
       score_lib_state
       HighFive::HighFive
@@ -224,9 +252,9 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
       HighFive::HighFive
       ${ossia_hdf5_lib})
   target_compile_definitions(score_addon_hdf5_concurrency_test PRIVATE
-    SCORE_HDF5_FORCE_SERIAL)
+    SCORE_HDF5_FORCE_SERIAL SCORE_LIB_HDF5_STATIC_DEFINE)
   target_include_directories(score_addon_hdf5_concurrency_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}")
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 
   # ... and on a system HDF5 that is not thread-safe when there is one: what a
   # build with OSSIA_USE_SYSTEM_LIBRARIES gets on most systems.
@@ -248,8 +276,10 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
           LIBS
             HighFive::Include
             "${SCORE_HDF5_SYSTEM_LIBRARY}")
+        target_compile_definitions(score_addon_hdf5_system_concurrency_test PRIVATE
+          SCORE_LIB_HDF5_STATIC_DEFINE)
         target_include_directories(score_addon_hdf5_system_concurrency_test PRIVATE
-          "${CMAKE_CURRENT_SOURCE_DIR}")
+          "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
         if(NOT SCORE_HDF5_SYSTEM_INCLUDE_DIR IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
           target_include_directories(score_addon_hdf5_system_concurrency_test BEFORE PRIVATE
             "${SCORE_HDF5_SYSTEM_INCLUDE_DIR}")
