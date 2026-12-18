@@ -561,15 +561,23 @@ struct CoordBlock
   std::vector<int64_t> iraw;
   void read(const Variable& v, int64_t first, int64_t n)
   {
-    raw.resize(std::size_t(n));
-    readRows(*v.coord, false, 1, first, n, raw.data());
+    // Past its end, no coordinate
+    const int64_t there = std::clamp<int64_t>(v.coordRows - first, 0, n);
+    raw.assign(std::size_t(n), std::numeric_limits<double>::quiet_NaN());
+    if(v.coordIntegral)
+      iraw.assign(std::size_t(n), 0);
+    if(there == 0)
+      return;
+    readRows(*v.coord, false, 1, first, there, raw.data());
+    v.coordCf.stored(raw.data(), std::size_t(there));
     if(v.coordIntegral)
     {
-      iraw.resize(std::size_t(n));
-      readRows(*v.coord, false, 1, first, n, iraw.data());
+      readRows(*v.coord, false, 1, first, there, iraw.data());
+      if(v.coord->getDataType().getSize() < 8)
+        v.coordCf.stored(iraw.data(), std::size_t(there));
     }
   }
-  std::optional<int64_t> time(const Variable& v, int64_t i, Dataset::TimeUnit unit) const
+  std::optional<int64_t> time(const Variable& v, int64_t i, Dataset::TimeFormat unit) const
   {
     const double r = raw[i];
     if(v.coordCf.isMissing(r))
@@ -732,11 +740,11 @@ Dataset::TablePtr readVariable(
       {
         std::optional<int64_t> t;
         if(tc < coordCols)
-          t = coord.time(v, i, recipe.timeUnit);
+          t = coord.time(v, i, Dataset::TimeFormat::of(recipe));
         else if(const double raw = row[tc - coordCols]; !v.cf.isMissing(raw))
           t = exactTime
-                  ? Dataset::toNanoseconds(itime[i], recipe.timeUnit)
-                  : Dataset::toNanoseconds(v.cf.unpack(raw), recipe.timeUnit);
+                  ? Dataset::toNanoseconds(itime[i], Dataset::TimeFormat::of(recipe))
+                  : Dataset::toNanoseconds(v.cf.unpack(raw), Dataset::TimeFormat::of(recipe));
         table.time().push_back(t.value_or(0));
         table.timeMissing().push_back(!t);
       }
@@ -750,7 +758,8 @@ Dataset::TablePtr readVariable(
           const bool missing = v.coordCf.isMissing(r);
           if(v.time)
           {
-            auto ns = missing ? std::nullopt : coord.time(v, i, recipe.timeUnit);
+            auto ns = missing ? std::nullopt
+                              : coord.time(v, i, Dataset::TimeFormat::of(recipe));
             auto text = ns ? Dataset::detail::formatIso8601(*ns) : std::string{};
             col.gen.emplace_back(text.empty() ? ossia::value{} : ossia::value{std::move(text)});
           }
@@ -1232,12 +1241,12 @@ NetCDFReader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
       {
         std::optional<int64_t> t;
         if(tc < v->coordColumns())
-          t = coord.time(*v, i, recipe.timeUnit);
+          t = coord.time(*v, i, Dataset::TimeFormat::of(recipe));
         else if(const double raw = buf[i * v->cols + tc - v->coordColumns()];
                 !v->cf.isMissing(raw))
-          t = exactTime ? Dataset::toNanoseconds(itime[i], recipe.timeUnit)
+          t = exactTime ? Dataset::toNanoseconds(itime[i], Dataset::TimeFormat::of(recipe))
                         : Dataset::toNanoseconds(
-                            v->cf.unpack(raw), recipe.timeUnit);
+                            v->cf.unpack(raw), Dataset::TimeFormat::of(recipe));
         if(t)
         {
           lo = lo ? std::min(*lo, *t) : *t;
