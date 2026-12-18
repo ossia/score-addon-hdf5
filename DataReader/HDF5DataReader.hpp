@@ -3,6 +3,7 @@
 #include <ossia/network/value/value.hpp>
 
 #include <DataReader/HDF5Ports.hpp>
+#include <halp/audio.hpp>
 #include <halp/controls.hpp>
 #include <halp/meta.hpp>
 
