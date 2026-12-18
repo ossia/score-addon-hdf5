@@ -3,6 +3,7 @@
 // conventions, CF time units, and the files it refuses.
 
 #include <DataReader/NetCDFReader.hpp>
+#include <Dataset/Readers/MappedFile.hpp>
 
 #include "NetCDFTestFile.hpp"
 
@@ -414,3 +415,63 @@ TEST_CASE("NetCDF: a column of integers as the time is exact", "[addons][netcdf]
     CHECK(reader.timeSpan(path, r) == std::optional<int64_t>{3});
   }
 }
+
+// A NetCDF-4 variable of 2^61 rows of which none is written, as a chunked
+// HDF5 dataset: its estimate is past the budget, read whole it is refused
+// before anything is reserved; one of 4 Mi rows reads.
+TEST_CASE("NetCDF: a variable that says it holds more than the memory budget", "[addons][netcdf][limits]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("huge.nc");
+  constexpr int64_t huge = int64_t(1) << 61;
+  constexpr int64_t large = int64_t(4) << 20;
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    HighFive::DataSetCreateProps chunked;
+    chunked.add(HighFive::Chunking({1024}));
+    f.createDataSet<float>(
+        "/huge", HighFive::DataSpace({hsize_t(huge)}, {HighFive::DataSpace::UNLIMITED}),
+        chunked);
+    f.createDataSet("/large", std::vector<float>(std::size_t(large), 0.5f));
+  }
+
+  NetCDFReader reader;
+  Dataset::Recipe r;
+  r.format = reader.format();
+  r.sheetOrDataset = "/huge";
+  r.timeColumn = -1;
+  const int64_t estimate = reader.memoryEstimate(path, r);
+  INFO("estimate " << estimate);
+  CHECK(estimate > Dataset::detail::decodeLimit());
+  QString error;
+  CHECK(!read(path, r, error));
+  INFO(error.toStdString());
+  CHECK(error.contains(QString::number(huge)));
+  CHECK(error.contains("budget"));
+
+  r.sheetOrDataset = "/large";
+  error.clear();
+  CHECK(reader.memoryEstimate(path, r) == large * 4);
+  const auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  CHECK(t->rows == large);
+
+  // Past a budget of 1 MiB its 16 MiB are refused; asked for whole, read
+  struct Budget
+  {
+    Budget() { Dataset::detail::setMemoryBudget(int64_t(1) << 20); }
+    ~Budget() { Dataset::detail::setMemoryBudget(Dataset::detail::defaultMemoryBudget); }
+  } budget;
+  error.clear();
+  CHECK(!read(path, r, error));
+  CHECK(error.contains("budget"));
+  Dataset::detail::TableLimit whole{Dataset::detail::maxDecodedBatch};
+  error.clear();
+  const auto w = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(w);
+  CHECK(w->rows == large);
+}
+

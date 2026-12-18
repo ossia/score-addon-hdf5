@@ -1,9 +1,11 @@
 #include "NetCDFReader.hpp"
 
+#include <Dataset/Readers/MappedFile.hpp>
 #include <Dataset/Readers/Columnar.hpp>
 
 #include <ossia/math/safe_math.hpp>
 
+#include <DataReader/HDF5ChunkCache.hpp>
 #include <DataReader/HDF5Serial.hpp>
 #include <DataReader/IncludeH5.hpp>
 #include <highfive/highfive.hpp>
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <span>
 
 namespace DataReader
 {
@@ -403,7 +406,7 @@ openVariable(const HighFive::File& f, const QString& qpath, QString& error)
   try
   {
     if(f.getObjectType(path) == HighFive::ObjectType::Dataset)
-      ds = f.getDataSet(path);
+      ds = openDataSetCached(f, path);
   }
   catch(const std::exception&)
   {
@@ -451,7 +454,7 @@ openVariable(const HighFive::File& f, const QString& qpath, QString& error)
     {
       if(f.getObjectType(scale) == HighFive::ObjectType::Dataset)
       {
-        auto c = f.getDataSet(scale);
+        auto c = openDataSetCached(f, scale);
         const auto cdims = c.getDimensions();
         // Of another length when the writer of an unlimited dimension stopped
         // between the two
@@ -635,9 +638,34 @@ void pushNumber(ColumnarTable::Column& col, double x, bool missing)
   col.flat.push_back(float(x));
 }
 
+//! The rows a recipe reads of a variable.
+int64_t rowsRead(const Variable& v, const Dataset::Recipe& recipe) noexcept
+{
+  return recipe.maxRows >= 0 ? std::min(recipe.maxRows, v.rows) : v.rows;
+}
+
+//! The bytes of @p rows rows of the columns @p cols of @p v and a time once
+//! read; the largest int64 when they do not fit one
+int64_t variableBytes(
+    const Variable& v, std::span<const int> cols, bool time, int64_t rows) noexcept
+{
+  // A coordinate of dates is text: a value per row
+  int64_t row = time ? int64_t(sizeof(int64_t)) : 0;
+  for(int c : cols)
+    row += (c < v.coordColumns() && v.time) ? int64_t(sizeof(ossia::value))
+                                            : int64_t(sizeof(float));
+  int64_t bytes{};
+  if(rows < 0 || Dataset::detail::mul_overflow(rows, row, &bytes))
+    return std::numeric_limits<int64_t>::max();
+  return bytes;
+}
+
+//! Rows [begin, end) of the variable as a table. @p blockOnly: a part of the
+//! file being streamed, without progress.
 Dataset::TablePtr readVariable(
-    const Variable& v, const Dataset::Recipe& recipe, Dataset::Progress& progress,
-    QString& error, HDF5Serial& serial)
+    const Variable& v, const Dataset::Recipe& recipe, int64_t begin, int64_t end,
+    Dataset::Progress& progress, QString& error, HDF5Serial& serial,
+    bool blockOnly = false)
 {
   const int ncols = v.fileColumns();
   const int tc = recipe.timeColumn;
@@ -654,7 +682,20 @@ Dataset::TablePtr readVariable(
   for(int c : cols)
     table.addColumn(plans[c], plans[c].name, plans[c].unit);
   table.setTimeColumn(tc >= 0);
-  const int64_t rows = recipe.maxRows >= 0 ? std::min(recipe.maxRows, v.rows) : v.rows;
+  const int64_t rows = end - begin;
+  // The rows the file says it has, before anything is reserved for them
+  if(const int64_t bytes = variableBytes(v, cols, tc >= 0, rows);
+     bytes > Dataset::detail::tableLimit())
+  {
+    error = QObject::tr(
+                "%1 says it holds %2 rows, %3 bytes once read, past the memory budget "
+                "of %4 bytes (Settings > Data)")
+                .arg(QString::fromStdString(v.name))
+                .arg(rows)
+                .arg(bytes)
+                .arg(Dataset::detail::tableLimit());
+    return {};
+  }
   table.reserve(rows);
 
   const bool needCoord
@@ -667,15 +708,16 @@ Dataset::TablePtr readVariable(
   const bool exactTime = exactTimeColumn(v, tc);
   std::vector<int64_t> itime;
 
-  progress.set(0, rows);
-  for(int64_t first = 0; first < rows; first += chunk)
+  if(!blockOnly)
+    progress.set(0, rows);
+  for(int64_t first = begin; first < end; first += chunk)
   {
     if(progress.cancelled())
     {
       error = QObject::tr("Cancelled");
       return {};
     }
-    const int64_t n = std::min(chunk, rows - first);
+    const int64_t n = std::min(chunk, end - first);
     serial.yield();
     readRows(v.ds, v.twoD, v.cols, first, n, buf.data());
     if(needCoord)
@@ -723,11 +765,84 @@ Dataset::TablePtr readVariable(
       }
     }
     table.endBatch(n);
-    progress.set(first + n, rows);
+    if(!blockOnly)
+      progress.set(first + n - begin, rows);
   }
 
+  if(blockOnly && table.hasTime() && rows > 0
+     && std::all_of(table.timeMissing().begin(), table.timeMissing().end(), [](uint8_t m) {
+    return m != 0;
+  }))
+  {
+    // A block without a row that has a time: no rows, not an error
+    return std::make_shared<Dataset::Table>();
+  }
   return table.finish(recipe.rate > 0. ? recipe.rate : 1., error);
 }
+
+QString describeNetCDF(const std::exception& e);
+
+//! The variable of @p recipe in @p f: its path, or the first one.
+std::optional<Variable>
+openNetCDFRecipe(const HighFive::File& f, const Dataset::Recipe& recipe, QString& error)
+{
+  QString name = recipe.sheetOrDataset;
+  if(name.isEmpty())
+  {
+    const auto all = listVariables(f, error);
+    if(all.empty())
+      return std::nullopt;
+    name = all.front();
+  }
+  return openVariable(f, name, error);
+}
+
+/**
+ * @brief A streamed variable: blocks of rows read as hyperslabs of the
+ * variable and of its coordinate.
+ *
+ * The file stays open. Its HDF5 objects are created, used and destroyed
+ * under an HDF5Serial.
+ */
+class NetCDFRowSource final : public Dataset::BlockRowSource
+{
+public:
+  std::optional<HighFive::File> file;
+  std::optional<Variable> variable;
+  Dataset::Recipe recipe;
+  int64_t rows{};
+  int64_t blockRows{1};
+
+  ~NetCDFRowSource() override
+  {
+    HDF5Serial serial;
+    variable.reset();
+    file.reset();
+  }
+
+protected:
+  Dataset::TablePtr decodeBlock(int64_t b, QString& error) const override
+  {
+    try
+    {
+      HDF5Serial serial;
+      HighFive::SilenceHDF5 silence;
+      const int64_t begin = b * blockRows;
+      const int64_t end = std::min(rows, begin + blockRows);
+      Dataset::Progress progress;
+      return readVariable(*variable, recipe, begin, end, progress, error, serial, true);
+    }
+    catch(const std::exception& e)
+    {
+      error = describeNetCDF(e);
+    }
+    catch(...)
+    {
+      error = QObject::tr("The NetCDF file could not be read");
+    }
+    return {};
+  }
+};
 
 bool isNetCDF3(const QString& file)
 {
@@ -770,7 +885,7 @@ probeNetCDF(const QString& file, const Dataset::Recipe* hint, QString& error)
   if(!v)
     return std::nullopt;
   Dataset::Progress progress;
-  auto t = readVariable(*v, r, progress, error, serial);
+  auto t = readVariable(*v, r, 0, rowsRead(*v, r), progress, error, serial);
   if(!t)
     return std::nullopt;
   auto p = Dataset::detail::probeColumnar(*t, plansOf(*v), r.format);
@@ -1153,6 +1268,86 @@ NetCDFReader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
   return std::nullopt;
 }
 
+int64_t
+NetCDFReader::memoryEstimate(const QString& path, const Dataset::Recipe& recipe) const
+{
+  if(isNetCDF3(path))
+    return 0;
+  try
+  {
+    HDF5Serial serial;
+    HighFive::SilenceHDF5 silence;
+    const HighFive::File f{encodeNetCDFPath(path), HighFive::File::ReadOnly};
+    QString error;
+    auto v = openNetCDFRecipe(f, recipe, error);
+    if(!v)
+      return 0;
+    const auto cols = Dataset::detail::selectedColumns(recipe, v->fileColumns());
+    return variableBytes(*v, cols, recipe.timeColumn >= 0, rowsRead(*v, recipe));
+  }
+  catch(...)
+  {
+  }
+  return 0;
+}
+
+Dataset::StreamPtr NetCDFReader::openStream(
+    const QString& path, const Dataset::Recipe& recipe, Dataset::Progress& progress,
+    QString& error) const
+{
+  if(isNetCDF3(path))
+  {
+    error = netCDF3Error();
+    return {};
+  }
+  try
+  {
+    auto src = std::make_shared<NetCDFRowSource>();
+    {
+      HDF5Serial serial;
+      HighFive::SilenceHDF5 silence;
+      src->file.emplace(encodeNetCDFPath(path), HighFive::File::ReadOnly);
+      src->variable = openNetCDFRecipe(*src->file, recipe, error);
+      if(!src->variable)
+        return {};
+      if(recipe.timeColumn >= src->variable->fileColumns())
+      {
+        error = QObject::tr("No time column %1").arg(recipe.timeColumn);
+        return {};
+      }
+    }
+    src->recipe = recipe;
+    src->rows = rowsRead(*src->variable, recipe);
+    src->blockRows = blockRows > 0
+                         ? blockRows
+                         : std::max<int64_t>(64, (1 << 16) / src->variable->fileColumns());
+    const int64_t blocks = (src->rows + src->blockRows - 1) / src->blockRows;
+    const int64_t rows = src->rows;
+    // The blocks stop at the rows of the recipe: no limit within one
+    auto s = Dataset::BlockRowSource::index(
+        std::move(src), blocks, -1, rows, recipe.order, progress, error);
+    if(s && s->schema.rows == 0 && rows > 0 && recipe.timeColumn >= 0)
+    {
+      error = QObject::tr("No cell of the time column is a time");
+      return {};
+    }
+    return s;
+  }
+  catch(const std::bad_alloc&)
+  {
+    error = QObject::tr("Not enough memory to index the NetCDF file");
+  }
+  catch(const std::exception& e)
+  {
+    error = describeNetCDF(e);
+  }
+  catch(...)
+  {
+    error = QObject::tr("The NetCDF file could not be read");
+  }
+  return {};
+}
+
 Dataset::TablePtr NetCDFReader::read(
     const QString& path, const Dataset::Recipe& recipe, Dataset::Progress& progress,
     QString& error) const
@@ -1178,7 +1373,7 @@ Dataset::TablePtr NetCDFReader::read(
     auto v = openVariable(f, name, error);
     if(!v)
       return {};
-    return readVariable(*v, recipe, progress, error, serial);
+    return readVariable(*v, recipe, 0, rowsRead(*v, recipe), progress, error, serial);
   }
   catch(const std::bad_alloc&)
   {
