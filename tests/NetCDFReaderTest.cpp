@@ -4,6 +4,8 @@
 
 #include <DataReader/NetCDFReader.hpp>
 #include <Dataset/Readers/MappedFile.hpp>
+#include <Dataset/Units.hpp>
+#include <ossia/network/dataspace/dataspace_visitors.hpp>
 
 #include "NetCDFTestFile.hpp"
 
@@ -315,6 +317,81 @@ TEST_CASE("NetCDF: attributes in UTF-8, as h5netcdf and xarray write them", "[ad
   CHECK(t->time[2] == t2024 + 2 * hour);
   REQUIRE(t->columns.size() == 1);
   CHECK(t->columns[0].unit == "°C");
+}
+
+TEST_CASE("NetCDF: CF units become the ossia units of the outlets", "[addons][netcdf][units]")
+{
+  // UDUNITS spellings: what CF files hold, mapped where ossia has the unit
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("cf_units.nc");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    // A time coordinate each: a scale is attached once
+    const auto variable = [&](std::string name, const char* units, const char* standard) {
+      const std::string time = "/time" + name.substr(1);
+      auto t = f.createDataSet(time, std::vector<double>{0, 1, 2});
+      t.createAttribute<std::string>("units", std::string("hours since 2024-01-01"));
+      auto v = f.createDataSet(name, std::vector<float>{1.f, 2.f, 3.f});
+      v.createAttribute<std::string>("units", std::string(units));
+      v.createAttribute<std::string>("standard_name", std::string(standard));
+      DataReader::test::attachScale(f, v, t, time, 1);
+    };
+    variable("/wind", "m s-1", "wind_speed");
+    variable("/lat", "degrees_north", "latitude");
+    variable("/dir", "degree", "wind_from_direction");
+    variable("/temp", "K", "air_temperature");
+    variable("/rh", "1", "relative_humidity");
+  }
+
+  struct Case
+  {
+    const char* variable;
+    const char* text;
+    const char* unit;
+  };
+  const Case cases[]{
+      {"/wind", "m s-1", "speed.m/s"},
+      {"/lat", "degrees_north", "angle.degree"},
+      {"/dir", "degree", "angle.degree"},
+      {"/temp", "K", ""},
+      {"/rh", "1", ""},
+  };
+  for(const auto& c : cases)
+  {
+    INFO(c.variable);
+    QString error;
+    Dataset::Recipe r;
+    r.sheetOrDataset = c.variable;
+    r.timeColumn = 0;
+    auto t = read(path, r, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    REQUIRE(t->columns.size() == 1);
+    // The text of the file is kept; the outlet declares the ossia unit
+    CHECK(t->columns[0].unit == c.text);
+    {
+      const auto u = Dataset::columnUnit(t->columns[0]);
+      CHECK((u ? std::string{ossia::get_pretty_unit_text(u)} : std::string{}) == c.unit);
+      // Shown as the user writes it: the ossia unit without its dataspace
+      CHECK(
+          Dataset::unitLabel(t->columns[0].unit)
+          == (u ? Dataset::prettyUnit(u) : QString::fromUtf8(c.text)));
+      if(u)
+        CHECK_FALSE(Dataset::unitLabel(t->columns[0].unit).contains('.'));
+    }
+  }
+
+  // The columns of a vector variable each have its unit: m/s in weather.nc
+  QString error;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/wind";
+  r.timeColumn = 0;
+  auto t = read(fixture("weather.nc"), r, error);
+  REQUIRE(t);
+  REQUIRE(t->columns.size() == 3);
+  for(const auto& c : t->columns)
+    CHECK(ossia::get_pretty_unit_text(Dataset::columnUnit(c)) == "speed.m/s");
 }
 
 // A variable of two columns along a time coordinate: its first column, used
