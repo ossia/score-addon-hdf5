@@ -3,6 +3,7 @@
 #include <score/plugins/FactorySetup.hpp>
 
 #include <DataReader/HDF5Reader.hpp>
+#include <DataReader/NetCDFReader.hpp>
 #include <DataReader/XLSXReader.hpp>
 
 #include <score_plugin_dataset.hpp>
@@ -17,7 +18,8 @@ std::vector<score::InterfaceBase*> score_addon_datareader::factories(
 {
   return instantiate_factories<
       score::ApplicationContext,
-      FW<Dataset::Reader, DataReader::XLSXReader, DataReader::HDF5Reader>>(ctx, key);
+      FW<Dataset::Reader, DataReader::XLSXReader, DataReader::HDF5Reader,
+         DataReader::NetCDFReader>>(ctx, key);
 }
 
 std::vector<score::PluginKey> score_addon_datareader::required() const
