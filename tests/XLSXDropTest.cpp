@@ -136,6 +136,11 @@ struct DialogAnswer
     QObject::connect(&timer, &QTimer::timeout, [this, answer = std::move(answer)] {
       if(auto* w = QApplication::activeModalWidget())
       {
+        // The import dialog opens while it reads the file: answered once it
+        // shows it, or says why it cannot
+        if(auto* d = qobject_cast<Dataset::ImportDialog*>(w);
+           d && !d->ready() && d->readError().isEmpty())
+          return;
         timer.stop();
         asked = true;
         answer(*w);
@@ -318,6 +323,8 @@ TEST_CASE("an .xlsx of several sheets drops the sheet picked", "[addons][xlsx][d
         offered = items(*part);
         before = items(*time);
         part->setCurrentIndex(part->findText("Table"));
+        // Probed again on a worker
+        waitFor([&] { return !d->busy(); });
         after = items(*time);
         d->accept();
       }};
@@ -479,6 +486,7 @@ TEST_CASE("an .h5 drops as a Dataset of all the columns of a dataset", "[addons]
         {
           offered = items(*part);
           part->setCurrentIndex(part->findText("/m"));
+          waitFor([&] { return !d->busy(); });
           d->accept();
         }
         else
@@ -553,6 +561,7 @@ TEST_CASE("a NetCDF file drops as a Dataset of a variable and its time", "[addon
         {
           offered = items(*part);
           part->setCurrentIndex(part->findText("/wind"));
+          waitFor([&] { return !d->busy(); });
           d->accept();
         }
         else
