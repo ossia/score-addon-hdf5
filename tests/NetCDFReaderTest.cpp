@@ -552,3 +552,32 @@ TEST_CASE("NetCDF: a variable that says it holds more than the memory budget", "
   CHECK(w->rows == large);
 }
 
+TEST_CASE("NetCDF: variables compressed with deflate", "[addons][netcdf]")
+{
+  // The compression netCDF applies with zlib=True / _DeflateLevel
+  CHECK(H5Zfilter_avail(H5Z_FILTER_DEFLATE) > 0);
+
+  // wind: shuffle and deflate 5; count: deflate 9 (deflate.cdl)
+  QString error;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/wind";
+  r.timeColumn = 0;
+  auto t = read(fixture("deflate.nc"), r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->columns.size() == 3);
+  CHECK(t->time[5] == t2024 + 5 * hour);
+  CHECK(column(*t, 0) == std::vector<float>{0.f, 1.f, 2.f, 3.f, 4.f, 5.f});
+  CHECK(column(*t, 1) == std::vector<float>{0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f});
+  CHECK(column(*t, 2) == std::vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+
+  r.sheetOrDataset = "/count";
+  t = read(fixture("deflate.nc"), r, error);
+  REQUIRE(t);
+  CHECK(t->value(0, 3) == ossia::value{30});
+
+  NetCDFReader reader;
+  auto p = reader.probe(fixture("deflate.nc"), error);
+  REQUIRE(p);
+  CHECK(reader.timeSpan(fixture("deflate.nc"), r) == 5 * hour);
+}

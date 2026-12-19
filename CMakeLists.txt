@@ -56,6 +56,27 @@ block()
     if(WIN32)
         set(H5_HAVE_VASPRINTF 0 CACHE "" INTERNAL)
     endif()
+
+    # Deflate: the compression of most NetCDF-4 variables and of many HDF5
+    # datasets. Without it a compressed dataset is listed, then fails to read.
+    # score's zlib (zlib-ng, its symbols prefixed and hidden) when score has
+    # one, else one found on the system or in the SDK. Never downloaded.
+    if(NOT TARGET score_zlib AND EXISTS "${SCORE_ROOT_SOURCE_DIR}/3rdparty/zlib.cmake")
+      include("${SCORE_ROOT_SOURCE_DIR}/3rdparty/zlib.cmake")
+    endif()
+    if(TARGET score_zlib)
+      set(HDF5_ENABLE_ZLIB_SUPPORT 1)
+      # zlib is configured here: HDF5 links what LINK_COMP_LIBS names
+      set(H5_ZLIB_HEADER "zlib.h")
+      set(LINK_COMP_LIBS score_zlib)
+    else()
+      find_package(ZLIB QUIET)
+      if(ZLIB_FOUND)
+        set(HDF5_ENABLE_ZLIB_SUPPORT 1)
+      else()
+        message(WARNING "HDF5: no zlib, compressed datasets will not be read")
+      endif()
+    endif()
     add_subdirectory(3rdparty/hdf5)
   endif()
 
@@ -243,6 +264,8 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
       ${ossia_hdf5_lib})
   target_include_directories(score_addon_hdf5_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_definitions(score_addon_hdf5_reader_test PRIVATE
+    NETCDF_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 
   # The NetCDF-4 reader on files written by the netCDF library: coordinates,
   # CF attributes and time units, NetCDF-3 and damaged files refused.

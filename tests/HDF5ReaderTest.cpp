@@ -397,3 +397,18 @@ TEST_CASE("an HDF5 dataset that says it holds more than the memory budget", "[ad
   CHECK(w->rows == large);
 }
 
+TEST_CASE("an HDF5 dataset compressed with deflate", "[addons][hdf5]")
+{
+  CHECK(H5Zfilter_avail(H5Z_FILTER_DEFLATE) > 0);
+
+  // A NetCDF-4 file is an HDF5 file: /wind is shuffled and deflated
+  const QString path = QStringLiteral(NETCDF_FIXTURES "/deflate.nc");
+  QString error;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/wind";
+  const auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->columns.size() == 3);
+  CHECK(column(*t, 2) == std::vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+}
