@@ -20,6 +20,11 @@ weather.nc (NetCDF-4), dimensions time = 6, station = 3, level = 2:
 noleap.nc: time(time) "days since 2000-01-01", calendar "noleap"; v(time).
 epoch.nc: t(t) int64 "seconds since 1970-01-01T00:00:00Z"; v(t) float.
 classic.nc: the same as noleap.nc, NetCDF-3 classic format.
+
+deflate.nc is not written here but by the netCDF library's own ncgen, from
+deflate.cdl (compressed variables: wind with shuffle and deflate 5, count with
+deflate 9; the values of weather.nc's without missing ones):
+    ncgen -k nc4 -o deflate.nc deflate.cdl
 """
 import os
 import sys
