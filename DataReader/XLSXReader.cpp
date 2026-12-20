@@ -372,7 +372,7 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
                               : score::readZipMember(file, workbookRelsPart, zipError);
   if(workbook.isEmpty() || rels.isEmpty())
   {
-    error = QObject::tr("This is not an Excel workbook, or the file is damaged.");
+    error = QObject::tr("This is not an Excel workbook, or the file is damaged");
     return {};
   }
 
@@ -394,7 +394,7 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
     }
     if(xml.hasError())
     {
-      error = QObject::tr("The workbook is damaged (%1).").arg(xml.errorString());
+      error = QObject::tr("The workbook is damaged (%1)").arg(xml.errorString());
       return {};
     }
   }
@@ -422,11 +422,11 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
   }
   if(xml.hasError())
   {
-    error = QObject::tr("The workbook is damaged (%1).").arg(xml.errorString());
+    error = QObject::tr("The workbook is damaged (%1)").arg(xml.errorString());
     return {};
   }
   if(sheets.empty())
-    error = QObject::tr("The workbook has no visible worksheet.");
+    error = QObject::tr("The workbook has no visible worksheet");
   return sheets;
 }
 
