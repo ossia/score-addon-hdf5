@@ -60,8 +60,11 @@ struct Folder
 
   Folder() { REQUIRE(dir.isValid()); }
 
-  //! `parts` (path in the archive, content) zipped into `name`
-  QString zip(const QString& name, const std::vector<std::pair<QString, QByteArray>>& parts)
+  //! `parts` (path in the archive, content) zipped into `name`, deflated at
+  //! `level` (0: stored)
+  QString zip(
+      const QString& name, const std::vector<std::pair<QString, QByteArray>>& parts,
+      int level = 6)
   {
     const QString root = dir.filePath(name + ".parts");
     std::vector<score::ZipEntry> entries;
@@ -77,7 +80,7 @@ struct Folder
     }
     const QString archive = dir.filePath(name);
     QString error;
-    REQUIRE(score::writeZipArchive(archive, entries, 6, error));
+    REQUIRE(score::writeZipArchive(archive, entries, level, error));
     return archive;
   }
 
@@ -98,7 +101,7 @@ struct Folder
   //! <numFmt> of <dxfs> are no cell styles: a date format in each.
   QString styledSheet(
       const QString& name, const QByteArray& numFmts, const QByteArray& xfs,
-      const QByteArray& rows, bool date1904 = false)
+      const QByteArray& rows, bool date1904 = false, int level = 6)
   {
     const QByteArray styles = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -118,7 +121,8 @@ struct Folder
                     relationship("rId1", sheetRel, "worksheets/sheet1.xml")
                     + relationship("rId2", stylesRel, "theme/../styles/main.xml"))},
                {"xl/styles/main.xml", styles},
-               {"xl/worksheets/sheet1.xml", worksheet(rows)}});
+               {"xl/worksheets/sheet1.xml", worksheet(rows)}},
+        level);
   }
 
   //! A workbook of one sheet "Data" with these shared strings and styles
