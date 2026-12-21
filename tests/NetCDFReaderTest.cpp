@@ -611,3 +611,295 @@ TEST_CASE("NetCDF: variables compressed with deflate", "[addons][netcdf]")
   REQUIRE(p);
   CHECK(reader.timeSpan(fixture("deflate.nc"), r) == 5 * hour);
 }
+
+// Integers float32 does not hold, as ids or past 2^53 where a double does not
+// hold them either, are read as integers and kept exactly
+// (Table::exactBlocks), read whole and played from the file; unsigned 64-bit
+// ones past int64 stay floats, not clipped.
+TEST_CASE("NetCDF: integers float32 does not hold are kept exactly", "[addons][netcdf][exact]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("ids.nc");
+  constexpr int64_t n = 3000;
+  // The first ids are small: blocks of those have no exact values
+  const auto idOf = [](int64_t i) -> int64_t { return i < 1000 ? i : 1'539'435'366 + i; };
+  const auto bigOf = [](int64_t i) -> int64_t { return 9'007'199'254'740'993 + 2 * i; };
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    std::vector<std::vector<int64_t>> rows;
+    rows.reserve(n);
+    for(int64_t i = 0; i < n; i++)
+      rows.push_back({i, idOf(i), bigOf(i)});
+    f.createDataSet("/v", rows);
+    f.createDataSet("/u", std::vector<uint64_t>{1, 9'223'372'036'854'775'813u});
+  }
+  NetCDFReader reader;
+  Dataset::Recipe r;
+  r.format = reader.format();
+  r.sheetOrDataset = "/v";
+  r.timeColumn = 0;
+  r.timeUnit = Dataset::TimeUnit::Milliseconds;
+
+  const auto check = [&](const Dataset::Table& t, int64_t first, int64_t count) {
+    REQUIRE(t.columns.size() == 2);
+    REQUIRE(t.columns[0].exact >= 0);
+    REQUIRE(t.columns[1].exact >= 0);
+    CHECK(t.columns[0].type == ossia::val_type::INT);
+    for(int64_t i = 0; i < count; i++)
+    {
+      INFO("row " << first + i);
+      REQUIRE(t.exact(0, i));
+      CHECK(*t.exact(0, i) == idOf(first + i));
+      CHECK(*t.exact(1, i) == bigOf(first + i));
+    }
+    // float32 makes the two ids one number
+    if(first <= 1000 && first + count > 1001)
+      CHECK(t.numeric(0, 1000 - first)[0] == t.numeric(0, 1001 - first)[0]);
+  };
+
+  QString error;
+  const auto whole = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(whole);
+  REQUIRE(whole->rows == n);
+  check(*whole, 0, n);
+  CHECK(whole->value(0, 1001) == ossia::value{int32_t(idOf(1001))});
+
+  // Played from the file, by blocks of 500 rows
+  reader.blockRows = 500;
+  Dataset::Progress p;
+  const auto s = reader.openStream(path, r, p, error);
+  REQUIRE(s);
+  REQUIRE(s->schema.columns[0].exact >= 0);
+  Dataset::Table chunk;
+  REQUIRE(s->source->read(0, n, chunk, error));
+  check(chunk, 0, n);
+  REQUIRE(s->source->read(990, 20, chunk, error));
+  check(chunk, 990, 20);
+
+  // Unsigned past int64: the nearest float, not clipped to int64
+  r.sheetOrDataset = "/u";
+  r.timeColumn = -1;
+  const auto u = read(path, r, error);
+  REQUIRE(u);
+  CHECK(u->columns[0].exact == -1);
+  CHECK(u->numeric(0, 1)[0] == float(9'223'372'036'854'775'813.));
+}
+
+namespace
+{
+//! /v, float32, with the attributes `set` gives it, and nothing else
+template <typename T, typename F>
+Dataset::TablePtr oneVariable(const std::vector<T>& values, F&& set)
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("v.nc");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    auto v = f.createDataSet("/v", values);
+    set(v);
+  }
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/v";
+  QString error;
+  auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->columns.size() == 1);
+  return t;
+}
+}
+
+// Attributes are often doubles whatever the type of the variable: 1e20 in
+// float32 is not 1e20.
+TEST_CASE("NetCDF: missing and valid values as doubles on float32 data", "[addons][netcdf]")
+{
+  const auto missing = oneVariable(std::vector<float>{1.f, 1e20f, 3.f}, [](auto& v) {
+    v.template createAttribute<double>("missing_value", 1e20);
+  });
+  CHECK(column(*missing, 0) == std::vector<float>{1.f, -999.f, 3.f});
+
+  const auto fill = oneVariable(std::vector<float>{1.f, -9999.9f, 3.f}, [](auto& v) {
+    v.template createAttribute<double>("_FillValue", -9999.9);
+  });
+  CHECK(column(*fill, 0) == std::vector<float>{1.f, -999.f, 3.f});
+
+  // The bounds are valid values: 0.1 in float32 is more than 0.1
+  const auto valid = oneVariable(std::vector<float>{0.1f, 0.05f, 0.7f, 0.8f}, [](auto& v) {
+    v.template createAttribute<double>("valid_min", 0.05);
+    v.template createAttribute<double>("valid_max", 0.7);
+  });
+  CHECK(column(*valid, 0) == std::vector<float>{0.1f, 0.05f, 0.7f, -999.f});
+}
+
+// The convention of netCDF-Java for unsigned data in a signed type, which
+// NetCDF-3 and its descendants (GOES-R) use.
+TEST_CASE("NetCDF: _Unsigned integers", "[addons][netcdf]")
+{
+  const auto packed = oneVariable(std::vector<int16_t>{100, -25536, -1, -2}, [](auto& v) {
+    v.template createAttribute<std::string>("_Unsigned", std::string("true"));
+    v.template createAttribute<int16_t>("_FillValue", int16_t(-1));
+    v.template createAttribute<std::vector<int16_t>>(
+        "valid_range", std::vector<int16_t>{0, -3});
+    v.template createAttribute<double>("scale_factor", 0.5);
+  });
+  // 40000 × 0.5; the fill value; 65534, past the valid 65533
+  CHECK(column(*packed, 0) == std::vector<float>{50.f, 20000.f, -999.f, -999.f});
+
+  const auto bytes = oneVariable(std::vector<int8_t>{1, -56}, [](auto& v) {
+    v.template createAttribute<std::string>("_Unsigned", std::string("true"));
+  });
+  CHECK(bytes->columns[0].type == ossia::val_type::INT);
+  CHECK(bytes->value(0, 1) == ossia::value{200});
+
+  const auto ids = oneVariable(std::vector<int32_t>{1, -2}, [](auto& v) {
+    v.template createAttribute<std::string>("_Unsigned", std::string("true"));
+    v.template createAttribute<int32_t>("_FillValue", int32_t(-1));
+  });
+  REQUIRE(ids->columns[0].exact >= 0);
+  CHECK(*ids->exact(0, 1) == 4'294'967'294);
+
+  // The other way, on an unsigned type
+  const auto sign = oneVariable(std::vector<uint8_t>{1, 200}, [](auto& v) {
+    v.template createAttribute<std::string>("_Unsigned", std::string("false"));
+  });
+  CHECK(column(*sign, 0) == std::vector<float>{1.f, -56.f});
+}
+
+// An epoch out of the range of int64 nanoseconds, the dates in it: weather
+// reanalyses count from the year 1.
+TEST_CASE("NetCDF: times counted from the year 1", "[addons][netcdf]")
+{
+  const auto timed = [](const std::string& units, const std::string& calendar, auto values) {
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath("t.nc");
+    {
+      HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+      auto time = f.createDataSet("/time", values);
+      time.template createAttribute<std::string>("units", units);
+      if(!calendar.empty())
+        time.template createAttribute<std::string>("calendar", calendar);
+      auto v = f.createDataSet("/v", std::vector<float>(values.size(), 1.f));
+      test::attachScale(f, v, time, "/time", 1);
+    }
+    Dataset::Recipe r;
+    r.sheetOrDataset = "/v";
+    r.timeColumn = 0;
+    QString error;
+    const auto t = read(path, r, error);
+    INFO(units << ' ' << calendar << ": " << error.toStdString());
+    REQUIRE(t);
+    NetCDFReader reader;
+    CHECK(reader.timeSpan(path, r) == t->time.back() - t->time.front());
+    return std::vector<int64_t>(t->time.begin(), t->time.end());
+  };
+  constexpr int64_t day = 24 * hour;
+  // date.toordinal() - 1 of 2024-01-01
+  constexpr int64_t days = 738885;
+  CHECK(
+      timed("days since 0001-01-01", "proleptic_gregorian", std::vector<int64_t>{days, days + 1})
+      == std::vector<int64_t>{t2024, t2024 + day});
+  CHECK(
+      timed(
+          "hours since 0001-01-01 00:00:00", "proleptic_gregorian",
+          std::vector<double>{days * 24., days * 24. + 1.5})
+      == std::vector<int64_t>{t2024, t2024 + hour + hour / 2});
+  // The standard calendar is the Julian one before 1582-10-15: two days more
+  // from the year 1, as in the NCEP files
+  CHECK(
+      timed("hours since 1-1-1 00:00:0.0", "", std::vector<double>{(days + 2) * 24.})
+      == std::vector<int64_t>{t2024});
+  CHECK(
+      timed("days since 1582-10-04", "gregorian", std::vector<int64_t>{161151})
+      == std::vector<int64_t>{t2024});
+  CHECK(
+      timed("days since 1582-10-15", "gregorian", std::vector<int64_t>{161150})
+      == std::vector<int64_t>{t2024});
+}
+
+// The first by path may be one that cannot be read as a table: an
+// unstructured grid, a column per cell.
+TEST_CASE("NetCDF: a first variable of too many columns, and groups that loop", "[addons][netcdf]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("grid.nc");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet<float>("/a", HighFive::DataSpace({2, 70000}));
+    f.createDataSet("/b", std::vector<float>{1.f, 2.f});
+    REQUIRE(H5Lcreate_hard(f.getId(), "/", f.getId(), "/up", H5P_DEFAULT, H5P_DEFAULT) >= 0);
+  }
+  QString error;
+  CHECK(listNetCDFVariables(path, error) == std::vector<QString>{"/a", "/b"});
+  NetCDFReader reader;
+  const auto p = reader.probe(path, error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  CHECK(p->suggested.sheetOrDataset == "/b");
+  CHECK(p->parts == std::vector<QString>{"/a", "/b"});
+}
+
+// netCDF grows the variables of an unlimited dimension one by one: a writer
+// that stopped leaves them of different lengths.
+TEST_CASE("NetCDF: a time coordinate longer or shorter than its variable", "[addons][netcdf]")
+{
+  for(const int times : {5, 2})
+  {
+    INFO(times << " times for 3 rows");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath("cut.nc");
+    {
+      HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+      std::vector<int64_t> hours;
+      for(int i = 0; i < times; i++)
+        hours.push_back(i);
+      auto time = f.createDataSet("/time", hours);
+      time.createAttribute<std::string>("units", std::string("hours since 2024-01-01"));
+      auto v = f.createDataSet("/v", std::vector<float>{1.f, 2.f, 3.f});
+      test::attachScale(f, v, time, "/time", 1);
+    }
+    NetCDFReader reader;
+    QString error;
+    const auto p = reader.probe(path, error);
+    REQUIRE(p);
+    REQUIRE(p->names == std::vector<std::string>{"time", "v"});
+    CHECK(p->suggested.timeColumn == 0);
+    const auto t = read(path, p->suggested, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    // A row without a time is not read
+    REQUIRE(t->rows == std::min(times, 3));
+    CHECK(t->time[1] == t2024 + hour);
+    CHECK(column(*t, 0)[1] == 2.f);
+    CHECK(reader.timeSpan(path, p->suggested) == (t->rows - 1) * hour);
+  }
+}
+
+// CF asks for monotonic coordinates; the span is that of the table read all
+// the same.
+TEST_CASE("NetCDF: the time span of a coordinate not in time order", "[addons][netcdf]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("jump.nc");
+  constexpr int64_t n = 200000;
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    std::vector<double> times(n);
+    for(int64_t i = 0; i < n; i++)
+      times[i] = i == n / 2 ? 1e6 : double(i);
+    auto time = f.createDataSet("/time", times);
+    auto v = f.createDataSet("/v", std::vector<float>(n, 1.f));
+    test::attachScale(f, v, time, "/time", 1);
+  }
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/v";
+  r.timeColumn = 0;
+  r.timeUnit = Dataset::TimeUnit::Seconds;
+  CHECK(NetCDFReader{}.timeSpan(path, r) == 1'000'000 * int64_t(1'000'000'000));
+}

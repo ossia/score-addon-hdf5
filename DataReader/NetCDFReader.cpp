@@ -381,6 +381,8 @@ struct Variable
   int64_t cols{1};
   bool twoD{};
   bool integral{};
+  //! Integers that an int64 holds: all but unsigned 64-bit ones
+  bool int64Holds{};
   CFAttributes cf;
 
   std::optional<HighFive::DataSet> coord;
@@ -442,12 +444,17 @@ openVariable(const HighFive::File& f, const QString& qpath, QString& error)
   v.twoD = dims.size() == 2;
   v.cols = v.twoD ? int64_t(dims[1]) : 1;
   v.integral = type.getClass() == HighFive::DataTypeClass::Integer;
-  if(v.cols == 0 || v.cols > 65536)
+  v.int64Holds = v.integral
+                 && (type.getSize() < 8 || H5Tget_sign(type.getId()) != H5T_SGN_NONE);
+  if(v.cols == 0 || v.cols > maxPartColumns)
   {
     error = QObject::tr("Variable %1 has %2 columns").arg(qpath).arg(v.cols);
     return std::nullopt;
   }
   v.cf = readCF(v.ds);
+  // Signed 64-bit data that is unsigned: as an unsigned type
+  if(type.getSize() >= 8 && v.cf.addToNegative > 0.)
+    v.int64Holds = false;
 
   // The coordinate variable of the first dimension
   const auto scale = dimensionScale(v.ds.getId(), 0, int(dims.size()));
@@ -552,7 +559,7 @@ void readTimeColumn(const Variable& v, int tc, int64_t first, int64_t n, std::ve
     v.ds.select({std::size_t(first), col}, {std::size_t(n), 1}).read_raw(out.data());
   else
     v.ds.select({std::size_t(first)}, {std::size_t(n)}).read_raw(out.data());
-  if(v.integral)
+  if(v.int64Holds)
     v.cf.stored(out.data(), out.size());
 }
 
@@ -718,6 +725,14 @@ Dataset::TablePtr readVariable(
   CoordBlock coord;
   const bool exactTime = exactTimeColumn(v, tc);
   std::vector<int64_t> itime;
+  // Integers, not packed: read as integers, then kept exactly where float32
+  // does not hold them (ColumnarTable::keepExact)
+  const bool exactValues = v.int64Holds && !v.cf.packed;
+  const bool exactCoord = v.coord && !v.time && v.coordIntegral && !v.coordCf.packed;
+  std::vector<int64_t> ibuf;
+  if(exactValues)
+    ibuf.resize(buf.size());
+  std::vector<std::size_t> base(cols.size());
 
   if(!blockOnly)
     progress.set(0, rows);
@@ -730,7 +745,17 @@ Dataset::TablePtr readVariable(
     }
     const int64_t n = std::min(chunk, end - first);
     serial.yield();
-    readRows(v.ds, v.twoD, v.cols, first, n, buf.data());
+    if(exactValues)
+    {
+      readValues(v, first, n, ibuf.data());
+      std::transform(
+          ibuf.begin(), ibuf.begin() + n * v.cols, buf.begin(),
+          [](int64_t x) { return double(x); });
+    }
+    else
+      readValues(v, first, n, buf.data());
+    for(std::size_t k = 0; k < cols.size(); k++)
+      base[k] = table.column(k).flat.size();
     if(needCoord)
       coord.read(v, first, n);
     if(exactTime)
@@ -775,6 +800,14 @@ Dataset::TablePtr readVariable(
           pushNumber(col, v.cf.unpack(raw), v.cf.isMissing(raw));
         }
       }
+    }
+    for(std::size_t k = 0; k < cols.size(); k++)
+    {
+      const int c = cols[k];
+      if(c < coordCols ? exactCoord : exactValues)
+        ColumnarTable::keepExact(table.column(k), base[k], n, [&](int64_t i) {
+          return c < coordCols ? coord.iraw[i] : ibuf[i * v.cols + (c - coordCols)];
+        });
     }
     table.endBatch(n);
     if(!blockOnly)
