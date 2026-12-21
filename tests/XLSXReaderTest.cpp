@@ -5,12 +5,14 @@
 #include "XLSXTestWorkbook.hpp"
 
 #include <DataReader/XLSXReader.hpp>
+#include <Dataset/Readers/MappedFile.hpp>
 
 #include <ossia/math/safe_math.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -643,4 +645,303 @@ TEST_CASE("an .xlsx time column of integers is exact", "[addons][xlsx]")
   CHECK(column(*t, 0) == std::vector<float>{0.f, 1.f, 3.f});
   DataReader::XLSXReader reader;
   CHECK(reader.timeSpan(file, r) == std::optional<int64_t>{3});
+}
+
+TEST_CASE("an .xlsx number format says whether a number is a date", "[addons][xlsx]")
+{
+  using DataReader::XLSXNumberFormat;
+  const auto kind = [](const char16_t* code) {
+    return DataReader::classifyXLSXNumberFormat(QStringView{code});
+  };
+  // Dates, with and without a time of day, as writers spell them
+  CHECK(kind(u"yyyy-mm-dd") == XLSXNumberFormat::Date);
+  CHECK(kind(u"yyyy mmmm") == XLSXNumberFormat::Date);
+  CHECK(kind(u"mmm\\ yyyy") == XLSXNumberFormat::Date);
+  CHECK(kind(u"[$-409]mmmm\\ d\\,\\ yyyy;@") == XLSXNumberFormat::Date);
+  CHECK(kind(u"mmm") == XLSXNumberFormat::Date);
+  CHECK(kind(u"yyyy-mm-dd h:mm:ss") == XLSXNumberFormat::DateTime);
+  CHECK(kind(u"YYYY-MM-DD HH:MM:SS") == XLSXNumberFormat::DateTime);
+  CHECK(kind(u"m/d/yy h:mm AM/PM") == XLSXNumberFormat::DateTime);
+  // Times: m next to h or s is minutes
+  CHECK(kind(u"mm:ss") == XLSXNumberFormat::Time);
+  CHECK(kind(u"[h]:mm:ss") == XLSXNumberFormat::Time);
+  CHECK(kind(u"[mm]:ss.000") == XLSXNumberFormat::Time);
+  CHECK(kind(u"h:mm a/p") == XLSXNumberFormat::Time);
+  // Numbers: letters quoted, escaped, after _ or *, in brackets, or in a
+  // later section are not tokens
+  CHECK(kind(u"General") == XLSXNumberFormat::Number);
+  CHECK(kind(u"0.00E+00") == XLSXNumberFormat::Number);
+  CHECK(kind(u"0.0 \"days\"") == XLSXNumberFormat::Number);
+  CHECK(kind(u"0\\d") == XLSXNumberFormat::Number);
+  CHECK(kind(u"#,##0;[Red]-#,##0") == XLSXNumberFormat::Number);
+  CHECK(kind(u"[Red][>=100]0.00") == XLSXNumberFormat::Number);
+  CHECK(kind(u"0;0;\"-\";mm/dd") == XLSXNumberFormat::Number);
+  CHECK(kind(u"_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)") == XLSXNumberFormat::Number);
+  CHECK(kind(u"@\" .\"*.") == XLSXNumberFormat::Number);
+  CHECK(kind(u"0_s") == XLSXNumberFormat::Number);
+  CHECK(kind(u"") == XLSXNumberFormat::Number);
+}
+
+TEST_CASE("an Excel date serial is a time since the epoch", "[addons][xlsx]")
+{
+  using DataReader::excelSerialToNanoseconds;
+  constexpr int64_t day = 86'400'000'000'000;
+  // Days from 1970-01-01, by Howard Hinnant's days_from_civil
+  const auto days = [](int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return int64_t(era) * 146097 + int64_t(doe) - 719468;
+  };
+
+  SECTION("in the 1900 system, with Excel's 1900-02-29")
+  {
+    CHECK(excelSerialToNanoseconds(25569., false) == 0);
+    CHECK(excelSerialToNanoseconds(1., false) == days(1900, 1, 1) * day);
+    CHECK(excelSerialToNanoseconds(59., false) == days(1900, 2, 28) * day);
+    // The day that did not exist: as openpyxl reads it
+    CHECK(excelSerialToNanoseconds(60., false) == days(1900, 2, 28) * day);
+    CHECK(excelSerialToNanoseconds(61., false) == days(1900, 3, 1) * day);
+    CHECK(excelSerialToNanoseconds(45658.75, false) == days(2025, 1, 1) * day + 18 * 3600'000'000'000);
+    // Rounded to the millisecond: 0.1 s is not 0.0999999 s
+    CHECK(
+        excelSerialToNanoseconds(45658. + 0.1 / 86400., false)
+        == days(2025, 1, 1) * day + 100'000'000);
+  }
+  SECTION("in the 1904 system")
+  {
+    CHECK(excelSerialToNanoseconds(0., true) == days(1904, 1, 1) * day);
+    CHECK(excelSerialToNanoseconds(1., true) == days(1904, 1, 2) * day);
+    CHECK(excelSerialToNanoseconds(24107., true) == 0);
+    CHECK(excelSerialToNanoseconds(59., true) == days(1904, 2, 29) * day);
+  }
+  SECTION("out of the range of the times")
+  {
+    // 9999-12-31: Excel's last day, past the nanoseconds of an int64
+    CHECK_FALSE(excelSerialToNanoseconds(2958465., false));
+    CHECK_FALSE(excelSerialToNanoseconds(1e300, false));
+    CHECK_FALSE(excelSerialToNanoseconds(std::numeric_limits<double>::infinity(), false));
+    CHECK_FALSE(excelSerialToNanoseconds(std::numeric_limits<double>::quiet_NaN(), true));
+  }
+}
+
+namespace
+{
+std::vector<std::string> texts(const Table& t, std::size_t c)
+{
+  std::vector<std::string> res;
+  for(int64_t r = 0; r < t.rows; r++)
+    res.push_back(Dataset::detail::cellText(t, c, r));
+  return res;
+}
+}
+
+// As openpyxl reads the same cells: a number whose style has a date format is
+// a date, one with a time format a duration.
+TEST_CASE("an .xlsx number of a date format is a date", "[addons][xlsx]")
+{
+  Folder folder;
+  // Styles: 0 General, 1 built-in date (14), 2 a date and time of the
+  // workbook, 3 an elapsed time, 4 a number format, 5 a workbook format that
+  // takes the id of built-in 14, 6 built-in time (21); 170 is a <dxf>'s, not
+  // a cell style's
+  const QByteArray numFmts
+      = R"(<numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/><numFmt numFmtId="165" formatCode="[h]:mm:ss"/><numFmt numFmtId="166" formatCode="0.00"/><numFmt numFmtId="22" formatCode="0.000"/>)";
+  const QByteArray xfs
+      = R"(<xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"><alignment horizontal="left"/></xf><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="22"/><xf numFmtId="21"/><xf numFmtId="170"/>)";
+  const QByteArray rows = R"(
+<row r="1"><c r="A1" t="inlineStr"><is><t>time</t></is></c><c r="B1" t="inlineStr"><is><t>day</t></is></c><c r="C1" t="inlineStr"><is><t>hold</t></is></c><c r="D1" t="inlineStr"><is><t>mag</t></is></c><c r="E1" t="inlineStr"><is><t>label</t></is></c><c r="F1" t="inlineStr"><is><t>shift</t></is></c><c r="G1" t="inlineStr"><is><t>plain</t></is></c></row>
+<row r="2"><c r="A2" s="2"><v>45658.5</v></c><c r="B2" s="1"><v>45658</v></c><c r="C2" s="3"><v>1.5</v></c><c r="D2" s="4"><v>2.25</v></c><c r="E2" s="1" t="inlineStr"><is><t>45658</t></is></c><c r="F2" s="6"><v>0.25</v></c><c r="G2" s="7"><v>3</v></c></row>
+<row r="3"><c r="A3" s="2"><v>45659.0000011574</v></c><c r="B3" s="1"><v>60</v></c><c r="C3" s="3"><v>0.0006944444444</v></c><c r="D3" s="5"><v>4.5</v></c><c r="E3" s="1" t="str"><v>45659</v></c><c r="F3" s="6"><v>0.5</v></c><c r="G3" s="99"><v>4</v></c></row>)";
+  const auto styled = folder.styledSheet("styled.xlsx", numFmts, xfs, rows);
+
+  DataReader::XLSXReader reader;
+  QString error;
+  auto p = reader.probe(styled, error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  // The dates make the time column, as ISO dates of a text file
+  CHECK(p->suggested.timeColumn == 0);
+  CHECK(p->suggested.timeUnit == Dataset::TimeUnit::Iso8601);
+  REQUIRE(p->preview.size() == 2);
+  CHECK(p->preview[0][0] == "2025-01-01T12:00:00Z");
+  CHECK(p->preview[1][0] == "2025-01-02T00:00:00.1Z");
+
+  Recipe all;
+  const auto t = readSheet(styled, all);
+  REQUIRE(t->rows == 2);
+  CHECK(
+      names(*t)
+      == std::vector<std::string>{"time", "day", "hold", "mag", "label", "shift", "plain"});
+  CHECK(texts(*t, 0) == std::vector<std::string>{"2025-01-01T12:00:00Z", "2025-01-02T00:00:00.1Z"});
+  // A date without time of day; serial 60, Excel's 1900-02-29
+  CHECK(texts(*t, 1) == std::vector<std::string>{"2025-01-01", "1900-02-28"});
+  // Durations and times of day in seconds
+  CHECK(column(*t, 2) == std::vector<float>{129600.f, 60.f});
+  CHECK(column(*t, 5) == std::vector<float>{21600.f, 43200.f});
+  // A number format, also one under a built-in id; a style that does not
+  // exist; text that spells a number, whatever its style says: numbers
+  CHECK(column(*t, 3) == std::vector<float>{2.25f, 4.5f});
+  CHECK(column(*t, 6) == std::vector<float>{3.f, 4.f});
+  CHECK(column(*t, 4) == std::vector<float>{45658.f, 45659.f});
+
+  // In the time column, the dates whatever the unit says
+  for(auto unit : {Dataset::TimeUnit::Iso8601, Dataset::TimeUnit::Seconds})
+  {
+    Recipe timed = p->suggested;
+    timed.timeUnit = unit;
+    const auto tt = readSheet(styled, timed);
+    REQUIRE(tt->rows == 2);
+    CHECK(tt->time[0] == 1'735'732'800'000'000'000);
+    CHECK(tt->time[1] - tt->time[0] == 43'200'100'000'000);
+    CHECK(reader.timeSpan(styled, timed) == 43'200'100'000'000);
+  }
+}
+
+TEST_CASE("an .xlsx of the 1904 date system counts from 1904", "[addons][xlsx]")
+{
+  Folder folder;
+  const QByteArray rows = R"(
+<row r="1"><c r="A1" t="inlineStr"><is><t>date</t></is></c><c r="B1" t="inlineStr"><is><t>v</t></is></c></row>
+<row r="2"><c r="A2" s="1"><v>0</v></c><c r="B2"><v>1</v></c></row>
+<row r="3"><c r="A3" s="1"><v>44196</v></c><c r="B3"><v>2</v></c></row>)";
+  const auto file = folder.styledSheet(
+      "mac.xlsx", "", R"(<xf numFmtId="0"/><xf numFmtId="14"/>)", rows, true);
+  const auto t = readSheet(file);
+  REQUIRE(t->rows == 2);
+  CHECK(texts(*t, 0) == std::vector<std::string>{"1904-01-01", "2025-01-01"});
+
+  // The same serial in a workbook of the 1900 system
+  const auto pc = folder.styledSheet(
+      "pc.xlsx", "", R"(<xf numFmtId="0"/><xf numFmtId="14"/>)", rows, false);
+  const auto t1900 = readSheet(pc);
+  CHECK(texts(*t1900, 0) == std::vector<std::string>{"1899-12-30", "2020-12-31"});
+}
+
+TEST_CASE("an .xlsx without styles reads its numbers as numbers", "[addons][xlsx]")
+{
+  Folder folder;
+  // Cells with a style, but no styles part to say what it is
+  const auto file = folder.oneSheet("bare.xlsx", R"(
+<row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c></row>
+<row r="2"><c r="A2" s="1"><v>45658</v></c></row>)");
+  const auto t = readSheet(file);
+  CHECK(column(*t, 0) == std::vector<float>{45658.f});
+}
+
+// Styles cut short: what can be read is, and the table and the probe say
+// that dates may show as numbers, as the import dialog and the inspector
+// show it.
+TEST_CASE("an .xlsx of damaged styles reads, and says so", "[addons][xlsx][damaged]")
+{
+  Folder folder;
+  const QString stylesNote
+      = QStringLiteral("The workbook's styles could not be read: dates may show as numbers");
+  const auto notes = [](const Dataset::MalformedRecords& m) {
+    return Dataset::malformedText(m);
+  };
+  const auto probe = [](const QString& file) {
+    DataReader::XLSXReader reader;
+    QString error;
+    auto p = reader.probe(file, error);
+    INFO(error.toStdString());
+    REQUIRE(p);
+    return *p;
+  };
+
+  const QString whole
+      = folder.textAndDate("whole.xlsx", Folder::wholeStrings, Folder::wholeStyles);
+  const auto t = readSheet(whole);
+  CHECK(notes(t->malformed).isEmpty());
+  CHECK(notes(probe(whole).malformed).isEmpty());
+  CHECK(names(*t) == std::vector<std::string>{"day", "name"});
+  CHECK(t->value(0, 0) != ossia::value{45292});
+  CHECK(t->value(1, 0) == ossia::value{std::string("x")});
+
+  // Cut in a <xf>: the date is the number it is stored as
+  const QString styles = folder.textAndDate(
+      "styles.xlsx", Folder::wholeStrings,
+      R"(<styleSheet><cellXfs><xf numFmtId="0"/><xf num)");
+  const auto s = readSheet(styles);
+  CHECK(notes(s->malformed) == stylesNote);
+  CHECK(notes(probe(styles).malformed) == stylesNote);
+  CHECK(names(*s) == std::vector<std::string>{"day", "name"});
+  CHECK(s->value(0, 0) == ossia::value{45292});
+  CHECK(s->value(1, 0) == ossia::value{std::string("x")});
+
+  // A styles part the workbook names but that is not there
+  const QString missing = folder.zip(
+      "missing.xlsx",
+      {{"xl/workbook.xml", workbook(R"(<sheet name="Data" sheetId="1" r:id="rId1"/>)")},
+       {"xl/_rels/workbook.xml.rels",
+        relationships(
+            relationship("rId1", sheetRel, "worksheets/sheet1.xml")
+            + relationship("rId2", stylesRel, "styles.xml"))},
+       {"xl/sharedStrings.xml", Folder::wholeStrings},
+       {"xl/worksheets/sheet1.xml",
+        worksheet(
+            R"(<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>)"
+            R"(<row r="2"><c r="A2" s="1"><v>45292</v></c><c r="B2" t="s"><v>2</v></c></row>)")}});
+  const auto m = readSheet(missing);
+  CHECK(notes(m->malformed) == stylesNote);
+  CHECK(m->value(0, 0) == ossia::value{45292});
+}
+
+TEST_CASE("an .xlsx header of dates names its columns by them", "[addons][xlsx]")
+{
+  Folder folder;
+  const auto file = folder.styledSheet(
+      "months.xlsx", "", R"(<xf numFmtId="0"/><xf numFmtId="14"/>)", R"(
+<row r="1"><c r="A1" t="inlineStr"><is><t>city</t></is></c><c r="B1" s="1"><v>45292</v></c><c r="C1"><v>45292</v></c></row>
+<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><v>3</v></c></row>)");
+  CHECK(names(*readSheet(file)) == std::vector<std::string>{"city", "2024-01-01", "45292"});
+}
+
+// One shared text of 32 KiB in each of 2048 cells: a few KiB zipped, 64 MiB
+// once each cell has its text. Refused past a budget of 16 MiB, read under
+// the default one.
+TEST_CASE("XLSX: a shared text in every cell counts each cell against the budget", "[xlsx][limits]")
+{
+  Folder folder;
+  const std::string text(32768, 'x');
+  const QByteArray shared = QByteArray(R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>)")
+                            + QByteArray::fromStdString(text) + "</t></si></sst>";
+  constexpr int n = 2048;
+  QByteArray rows;
+  for(int r = 1; r <= n; r++)
+    rows += "<row r=\"" + QByteArray::number(r) + "\"><c r=\"A" + QByteArray::number(r)
+            + "\" t=\"s\"><v>0</v></c></row>";
+  const auto file = folder.zip(
+      "repeated.xlsx",
+      {{"xl/workbook.xml", workbook(R"(<sheet name="Data" sheetId="1" r:id="rId1"/>)")},
+       {"xl/_rels/workbook.xml.rels",
+        relationships(relationship("rId1", sheetRel, "worksheets/sheet1.xml"))},
+       {"xl/sharedStrings.xml", shared},
+       {"xl/worksheets/sheet1.xml", worksheet(rows)}});
+
+  DataReader::XLSXReader reader;
+  Recipe r;
+  r.header = false;
+  r.timeColumn = -1;
+  Dataset::Progress progress;
+  QString error;
+  {
+    struct Budget
+    {
+      Budget() { Dataset::detail::setMemoryBudget(int64_t(16) << 20); }
+      ~Budget() { Dataset::detail::setMemoryBudget(Dataset::detail::defaultMemoryBudget); }
+    } budget;
+    CHECK(!reader.read(file, r, progress, error));
+    INFO(error.toStdString());
+    CHECK(error.contains("memory budget"));
+  }
+  error.clear();
+  auto t = reader.read(file, r, progress, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  CHECK(t->rows == n);
+  CHECK(t->value(0, n - 1) == ossia::value{text});
 }

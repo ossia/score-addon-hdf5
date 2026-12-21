@@ -20,6 +20,8 @@ inline constexpr auto sheetRel
     = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
 inline constexpr auto chartRel
     = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet";
+inline constexpr auto stylesRel
+    = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
 
 //! <sheetData> rows inside the rest of a worksheet part
 inline QByteArray worksheet(const QByteArray& rows)
@@ -89,6 +91,57 @@ struct Folder
                 relationships(relationship("rId1", sheetRel, "worksheets/sheet1.xml"))},
                {"xl/worksheets/sheet1.xml", worksheet(rows)}});
   }
+
+  //! A workbook of one sheet "Data" holding `rows`, with these number
+  //! formats (<numFmt>) and cell styles (the <xf> of <cellXfs>), its dates
+  //! in the 1904 system when asked. The <xf> of <cellStyleXfs> and the
+  //! <numFmt> of <dxfs> are no cell styles: a date format in each.
+  QString styledSheet(
+      const QString& name, const QByteArray& numFmts, const QByteArray& xfs,
+      const QByteArray& rows, bool date1904 = false)
+  {
+    const QByteArray styles = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts>)" + numFmts + R"(</numFmts>
+<cellStyleXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellStyleXfs>
+<cellXfs>)" + xfs + R"(</cellXfs>
+<dxfs count="1"><dxf><numFmt numFmtId="170" formatCode="yyyy"/></dxf></dxfs>
+</styleSheet>)";
+    QByteArray wb = workbook(R"(<sheet name="Data" sheetId="1" r:id="rId1"/>)");
+    if(date1904)
+      wb.replace("<sheets>", R"(<workbookPr date1904="1"/><sheets>)");
+    // The styles part where only its relationship says, its target not clean
+    return zip(
+        name, {{"xl/workbook.xml", wb},
+               {"xl/_rels/workbook.xml.rels",
+                relationships(
+                    relationship("rId1", sheetRel, "worksheets/sheet1.xml")
+                    + relationship("rId2", stylesRel, "theme/../styles/main.xml"))},
+               {"xl/styles/main.xml", styles},
+               {"xl/worksheets/sheet1.xml", worksheet(rows)}});
+  }
+
+  //! A workbook of one sheet "Data" with these shared strings and styles
+  //! parts: a header of shared strings 0 and 1 (day, name), then a row of a
+  //! date of style 1 (2024-01-01) and shared string 2 (x). Whole, @p strings
+  //! and @p styles are wholeStrings and wholeStyles.
+  QString textAndDate(const QString& name, const QByteArray& strings, const QByteArray& styles)
+  {
+    const QByteArray rows
+        = R"(<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>)"
+          R"(<row r="2"><c r="A2" s="1"><v>45292</v></c><c r="B2" t="s"><v>2</v></c></row>)";
+    return zip(
+        name, {{"xl/workbook.xml", workbook(R"(<sheet name="Data" sheetId="1" r:id="rId1"/>)")},
+               {"xl/_rels/workbook.xml.rels",
+                relationships(relationship("rId1", sheetRel, "worksheets/sheet1.xml"))},
+               {"xl/sharedStrings.xml", strings},
+               {"xl/styles.xml", styles},
+               {"xl/worksheets/sheet1.xml", worksheet(rows)}});
+  }
+  static constexpr const char* wholeStrings
+      = "<sst><si><t>day</t></si><si><t>name</t></si><si><t>x</t></si></sst>";
+  static constexpr const char* wholeStyles
+      = R"(<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>)";
 
   //! Any file, not an archive
   QString file(const QString& name, const QByteArray& content)
