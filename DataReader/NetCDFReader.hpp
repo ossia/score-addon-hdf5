@@ -76,6 +76,7 @@ public:
   //! rows × the bytes of a row in memory, from the dimensions.
   int64_t
   memoryEstimate(const QString& path, const Dataset::Recipe& recipe) const override;
+  bool canStream() const noexcept override { return true; }
   //! The times read in one pass; a range of rows is then read from the
   //! blocks of rows that hold it, as hyperslabs of the variable and its
   //! coordinate.
