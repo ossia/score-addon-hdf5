@@ -3,6 +3,8 @@
 
 #include <QString>
 
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace DataReader
@@ -22,6 +24,41 @@ struct XLSXSheet
  * the file is not a workbook that can be read.
  */
 std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error);
+
+//! What a number format shows a cell's number as.
+enum class XLSXNumberFormat : uint8_t
+{
+  Number,
+  //! A date without time of day (yyyy-mm-dd, mmm yy): the number counts days
+  //! since the epoch of the workbook
+  Date,
+  //! A date and a time of day (m/d/yy h:mm)
+  DateTime,
+  //! A time of day or a duration (h:mm, [h]:mm:ss, mm:ss.0): days, no date
+  Time
+};
+
+/**
+ * @brief What the format code of a number format shows, as Excel and openpyxl
+ * read it: from the first section only; text in quotes, escaped characters
+ * (\x, _x, *x) and bracketed parts ([Red], [$-409], [>=100]) are not tokens,
+ * except the elapsed times [h], [mm], [ss]. y and d are dates; h, s, AM/PM
+ * and elapsed times are times; m is a month unless a time token is there, then
+ * minutes.
+ */
+XLSXNumberFormat classifyXLSXNumberFormat(QStringView code) noexcept;
+
+/**
+ * @brief An Excel date serial as nanoseconds since the Unix epoch, rounded to
+ * the millisecond as Excel shows it.
+ *
+ * The 1900 system counts from 1899-12-30, the 1904 system from 1904-01-01.
+ * In the 1900 system serials 1 to 59 are a day later than that count says:
+ * Excel takes 1900 as a leap year, serial 60 being 1900-02-29, which did not
+ * exist; it reads as 1900-02-28 here, as openpyxl reads it. nullopt when out
+ * of the range of int64 nanoseconds (years 1677 to 2262) or not finite.
+ */
+std::optional<int64_t> excelSerialToNanoseconds(double serial, bool date1904) noexcept;
 
 /**
  * @brief Excel workbooks (.xlsx, .xlsm) as Datasets: one worksheet, by name in

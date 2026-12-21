@@ -3,6 +3,9 @@
 #include <score/tools/Zip.hpp>
 
 #include <ossia/detail/hash_map.hpp>
+#include <ossia/math/safe_math.hpp>
+
+#include <Dataset/Readers/Columnar.hpp>
 
 #include <QDir>
 #include <QObject>
@@ -18,7 +21,8 @@
 //   xl/workbook.xml             the sheets, in tab order, each with a relationship id
 //   xl/_rels/workbook.xml.rels  relationship id -> path of the sheet's XML
 //   xl/sharedStrings.xml        the text of cells of type "s", by index (optional)
-//   xl/worksheets/sheetN.xml    <sheetData><row><c r="B2" t="..."><v>...</v></c>
+//   xl/styles.xml               the number formats of the cell styles (optional)
+//   xl/worksheets/sheetN.xml    <sheetData><row><c r="B2" s="1" t="..."><v>...</v></c>
 // Elements are matched by local name: files from different writers use
 // different namespace prefixes.
 namespace DataReader
@@ -28,6 +32,7 @@ namespace
 const QString workbookPart = QStringLiteral("xl/workbook.xml");
 const QString workbookRelsPart = QStringLiteral("xl/_rels/workbook.xml.rels");
 const QString sharedStringsPart = QStringLiteral("xl/sharedStrings.xml");
+const QString stylesPart = QStringLiteral("xl/styles.xml");
 
 //! "worksheets/sheet1.xml" or "/xl/worksheets/sheet1.xml" -> "xl/worksheets/sheet1.xml"
 QString resolveTarget(const QString& target)
@@ -126,7 +131,9 @@ enum class Kind : uint8_t
   Missing,
   Number,
   Bool,
-  Text
+  Text,
+  //! A number of a date format: nanoseconds since the Unix epoch
+  Date
 };
 
 struct Cell
@@ -137,7 +144,8 @@ struct Cell
   //! An integer that a double does not hold exactly: in Sheet::integers
   bool wide{};
   double number{};
-  //! Text: index in Sheet::texts. Wide integer: index in Sheet::integers.
+  //! Text: index in Sheet::texts. Wide integer, date: index in
+  //! Sheet::integers. A date is a day, without time, when `integral`.
   uint32_t text{};
 };
 
@@ -152,12 +160,28 @@ struct Sheet
   std::vector<std::size_t> rows{0};
   //! The shared strings first, then the other text cells
   std::vector<std::string> texts;
-  //! Integers past 2^53, exact
+  //! Integers past 2^53, exact; dates in nanoseconds
   std::vector<int64_t> integers;
   int columns{};
 
+  //! The styles part could not be read whole, or numbers have a style it
+  //! does not have: dates among them read as numbers.
+  bool stylesDamaged{};
+
   int64_t rowCount() const noexcept { return int64_t(rows.size()) - 1; }
 };
+
+//! What the sheet could not read as the workbook has it, as the import
+//! dialog and the inspector say it (Dataset::MalformedRecords::notes).
+std::vector<std::string> notesOf(const Sheet& s)
+{
+  std::vector<std::string> notes;
+  if(s.stylesDamaged)
+    notes.push_back(
+        QObject::tr("The workbook's styles could not be read: dates may show as numbers")
+            .toStdString());
+  return notes;
+}
 
 //! The integer spelled by a text that parseNumber read as integral
 std::optional<int64_t> exactInteger(std::string_view s) noexcept
@@ -261,16 +285,60 @@ struct SheetReader
   Sheet& sheet;
   //! The shared strings, each read once as a cell
   std::vector<Cell> shared;
+  //! The number format of each cell style
+  std::vector<XLSXNumberFormat> formats;
+  bool date1904{};
 
   // Storage reused from cell to cell
   QString value;
   QString inlineText;
   std::string raw;
 
-  //! The cell the reader is on (<c>), of type `type`, into `cell`, and its
-  //! text into `raw`. Leaves the reader on the cell's end. False: the cell
-  //! has no text at all.
-  bool readCell(QXmlStreamReader& xml, CellType type, Cell& cell)
+  //! A number of a cell of style `style` as its format shows it: a date,
+  //! or seconds for a time of day or a duration.
+  void applyFormat(Cell& cell, int style)
+  {
+    if(cell.kind != Kind::Number || style < 0)
+      return;
+    if(style >= std::ssize(formats))
+    {
+      // Not the default style: one the styles part should have
+      if(style > 0)
+        sheet.stylesDamaged = true;
+      return;
+    }
+    switch(formats[style])
+    {
+      case XLSXNumberFormat::Number:
+        break;
+      case XLSXNumberFormat::Date:
+      case XLSXNumberFormat::DateTime:
+        // Out of the range of the times: the number, as it is stored
+        if(const auto ns = excelSerialToNanoseconds(cell.number, date1904))
+        {
+          constexpr int64_t nsPerDay = 86'400'000'000'000;
+          cell.kind = Kind::Date;
+          cell.integral
+              = formats[style] == XLSXNumberFormat::Date && *ns % nsPerDay == 0;
+          cell.wide = false;
+          cell.text = uint32_t(sheet.integers.size());
+          sheet.integers.push_back(*ns);
+        }
+        break;
+      case XLSXNumberFormat::Time:
+        if(!cell.wide)
+        {
+          cell.number *= 86400.;
+          cell.integral = false;
+        }
+        break;
+    }
+  }
+
+  //! The cell the reader is on (<c>), of type `type` and style `style`, into
+  //! `cell`, and its text into `raw`. Leaves the reader on the cell's end.
+  //! False: the cell has no text at all.
+  bool readCell(QXmlStreamReader& xml, CellType type, int style, Cell& cell)
   {
     // resize(0), not clear(): clear() would give the memory back.
     value.resize(0);
@@ -337,6 +405,12 @@ struct SheetReader
           cell.text = uint32_t(sheet.texts.size());
           sheet.texts.push_back(raw);
         }
+        else if(type == CellType::Number)
+        {
+          // Only a stored number has a number format: text that spells one
+          // ("str" of a formula, inline text) stays what it says
+          applyFormat(cell, style);
+        }
         break;
     }
     return true;
@@ -357,13 +431,28 @@ cellTime(const Sheet& s, const Cell& c, Dataset::TimeFormat unit) noexcept
       return Dataset::toNanoseconds(c.number, unit);
     case Kind::Text:
       return Dataset::parseTime(s.texts[c.text], unit);
+    case Kind::Date:
+      // A date whatever the unit, as an ISO 8601 text cell is
+      return s.integers[c.text];
     default:
       return std::nullopt;
   }
 }
 }
 
-std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
+namespace
+{
+//! What the workbook part and its relationships say
+struct Workbook
+{
+  std::vector<XLSXSheet> sheets;
+  //! The styles part, if the workbook has one
+  QString styles;
+  //! Dates count from 1904-01-01, not 1899-12-30
+  bool date1904{};
+};
+
+Workbook readWorkbook(const QString& file, QString& error)
 {
   QString zipError;
   const QByteArray workbook = score::readZipMember(file, workbookPart, zipError);
@@ -376,6 +465,7 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
     return {};
   }
 
+  Workbook wb;
   // Relationship id -> sheet part. Only worksheets: chart sheets have no cells.
   ossia::hash_map<QString, QString> targets;
   {
@@ -386,10 +476,14 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
          && xml.name() == u"Relationship")
       {
         const auto a = xml.attributes();
-        if(a.value(QLatin1String("Type")).endsWith(u"/worksheet")
-           && a.value(QLatin1String("TargetMode")) != u"External")
+        if(a.value(QLatin1String("TargetMode")) == u"External")
+          continue;
+        const auto type = a.value(QLatin1String("Type"));
+        if(type.endsWith(u"/worksheet"))
           targets.insert_or_assign(
               a.value(QLatin1String("Id")).toString(), resolveTarget(a.value(QLatin1String("Target")).toString()));
+        else if(type.endsWith(u"/styles"))
+          wb.styles = resolveTarget(a.value(QLatin1String("Target")).toString());
       }
     }
     if(xml.hasError())
@@ -399,11 +493,19 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
     }
   }
 
-  std::vector<XLSXSheet> sheets;
+  auto& sheets = wb.sheets;
   QXmlStreamReader xml{workbook};
   while(!xml.atEnd())
   {
-    if(xml.readNext() != QXmlStreamReader::StartElement || xml.name() != u"sheet")
+    if(xml.readNext() != QXmlStreamReader::StartElement)
+      continue;
+    if(xml.name() == u"workbookPr")
+    {
+      const auto v = xml.attributes().value(QLatin1String("date1904"));
+      wb.date1904 = v == u"1" || v == u"true";
+      continue;
+    }
+    if(xml.name() != u"sheet")
       continue;
     const auto a = xml.attributes();
     if(!a.value(QLatin1String("state")).isEmpty() && a.value(QLatin1String("state")) != u"visible")
@@ -427,7 +529,194 @@ std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
   }
   if(sheets.empty())
     error = QObject::tr("The workbook has no visible worksheet");
-  return sheets;
+  return wb;
+}
+
+XLSXNumberFormat builtinNumberFormat(int id) noexcept
+{
+  // ECMA-376 18.8.30: 14 m/d/yyyy, 15 d-mmm-yy, 16 d-mmm, 17 mmm-yy,
+  // 18 h:mm AM/PM, 19 h:mm:ss AM/PM, 20 h:mm, 21 h:mm:ss, 22 m/d/yyyy h:mm,
+  // 45 mm:ss, 46 [h]:mm:ss, 47 mmss.0
+  if(id >= 14 && id <= 17)
+    return XLSXNumberFormat::Date;
+  if(id == 22)
+    return XLSXNumberFormat::DateTime;
+  if((id >= 18 && id <= 21) || (id >= 45 && id <= 47))
+    return XLSXNumberFormat::Time;
+  return XLSXNumberFormat::Number;
+}
+
+//! The number format of each cell style: <cellXfs> in order, each <xf>'s
+//! numFmtId a built-in format or one of <numFmts>.
+//! @p damaged: the part ends before it should, or is not XML.
+std::vector<XLSXNumberFormat> readCellFormats(const QByteArray& data, bool& damaged)
+{
+  ossia::hash_map<int, XLSXNumberFormat> custom;
+  std::vector<int> ids;
+  QXmlStreamReader xml{data};
+  // <numFmt> and <xf> are also in <dxfs> and <cellStyleXfs>: not cell styles
+  bool inNumFmts = false;
+  bool inCellXfs = false;
+  while(!xml.atEnd())
+  {
+    switch(xml.readNext())
+    {
+      case QXmlStreamReader::StartElement: {
+        const auto name = xml.name();
+        if(name == u"numFmts")
+          inNumFmts = true;
+        else if(name == u"cellXfs")
+          inCellXfs = true;
+        else if(inNumFmts && name == u"numFmt")
+        {
+          const auto a = xml.attributes();
+          bool ok = false;
+          const int id = a.value(QLatin1String("numFmtId")).toInt(&ok);
+          if(ok)
+            custom.insert_or_assign(
+                id, classifyXLSXNumberFormat(a.value(QLatin1String("formatCode"))));
+        }
+        else if(inCellXfs && name == u"xf")
+        {
+          bool ok = false;
+          const int id = xml.attributes().value(QLatin1String("numFmtId")).toInt(&ok);
+          ids.push_back(ok ? id : 0);
+        }
+        break;
+      }
+      case QXmlStreamReader::EndElement:
+        if(xml.name() == u"numFmts")
+          inNumFmts = false;
+        else if(xml.name() == u"cellXfs")
+          inCellXfs = false;
+        break;
+      default:
+        break;
+    }
+  }
+  // Damaged: the styles read until then
+  damaged = xml.hasError();
+  std::vector<XLSXNumberFormat> formats;
+  formats.reserve(ids.size());
+  for(int id : ids)
+  {
+    // A format of the workbook may take the id of a built-in one
+    auto it = custom.find(id);
+    formats.push_back(it != custom.end() ? it->second : builtinNumberFormat(id));
+  }
+  return formats;
+}
+}
+
+std::vector<XLSXSheet> listXLSXSheets(const QString& file, QString& error)
+{
+  return readWorkbook(file, error).sheets;
+}
+
+XLSXNumberFormat classifyXLSXNumberFormat(QStringView code) noexcept
+{
+  bool date = false;
+  bool time = false;
+  bool month = false;
+  const auto lower = [](QChar c) noexcept { return c.toLower().unicode(); };
+  const qsizetype n = code.size();
+  for(qsizetype i = 0; i < n; i++)
+  {
+    const char16_t c = lower(code[i]);
+    switch(c)
+    {
+      case u';':
+        // Only the first section, for positive numbers, as Excel shows dates
+        i = n;
+        break;
+      case u'"': {
+        const auto end = code.indexOf(u'"', i + 1);
+        i = end < 0 ? n : end;
+        break;
+      }
+      case u'\\':
+      case u'_':
+      case u'*':
+        // An escaped character, a space as wide as one, a fill character
+        i++;
+        break;
+      case u'[': {
+        const auto end = code.indexOf(u']', i + 1);
+        if(end < 0)
+        {
+          i = n;
+          break;
+        }
+        // [h], [mm], [ss]: elapsed time. Others: colors, locales, conditions
+        const QStringView inner = code.sliced(i + 1, end - i - 1);
+        if(!inner.isEmpty())
+        {
+          const char16_t first = lower(inner[0]);
+          if((first == u'h' || first == u'm' || first == u's')
+             && std::all_of(inner.begin(), inner.end(), [&](QChar x) {
+            return lower(x) == first;
+          }))
+            time = true;
+        }
+        i = end;
+        break;
+      }
+      case u'y':
+      case u'd':
+        date = true;
+        break;
+      case u'h':
+      case u's':
+        time = true;
+        break;
+      case u'm':
+        month = true;
+        break;
+      case u'a':
+        if(code.sliced(i).startsWith(u"am/pm", Qt::CaseInsensitive))
+        {
+          time = true;
+          i += 4;
+        }
+        else if(code.sliced(i).startsWith(u"a/p", Qt::CaseInsensitive))
+        {
+          time = true;
+          i += 2;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  // m is minutes next to hours or seconds, a month otherwise
+  date = date || (month && !time);
+  if(date)
+    return time ? XLSXNumberFormat::DateTime : XLSXNumberFormat::Date;
+  return time ? XLSXNumberFormat::Time : XLSXNumberFormat::Number;
+}
+
+std::optional<int64_t> excelSerialToNanoseconds(double serial, bool date1904) noexcept
+{
+  // Past a few hundred thousand days the nanoseconds overflow anyway: no
+  // conversion of a huge double to an integer
+  if(!ossia::safe_isfinite(serial) || serial > 1e7 || serial < -1e7)
+    return std::nullopt;
+  const double day = std::floor(serial);
+  // Excel shows times to the millisecond: 0.1 s is not 0.0999999 s
+  const int64_t ms = std::llround((serial - day) * 86'400'000.);
+  int64_t days = int64_t(day);
+  // 1900-01-01 is serial 1, but serial 60 is 1900-02-29, which did not exist:
+  // serials before it are a day later than counted from 1899-12-30
+  if(!date1904 && serial > 0. && serial < 60.)
+    days++;
+  // The epochs in days from 1970-01-01: 1899-12-30, 1904-01-01
+  days += date1904 ? -24'107 : -25'569;
+  int64_t msTotal{}, ns{};
+  if(Dataset::detail::mul_overflow(days, 86'400'000, &msTotal)
+     || Dataset::detail::add_overflow(msTotal, ms, &msTotal)
+     || Dataset::detail::mul_overflow(msTotal, 1'000'000, &ns))
+    return std::nullopt;
+  return ns;
 }
 
 
@@ -436,10 +725,21 @@ namespace
 //! The rows of `sheet` that `r` reads (skipped rows, header, at most
 //! maxRows): the sheet's XML read whole, then made a table.
 bool readSheet(
-    const QString& file, const XLSXSheet& xsheet, const Dataset::Recipe& r,
-    Dataset::Progress& progress, Sheet& sheet, QString& error)
+    const QString& file, const Workbook& wb, const XLSXSheet& xsheet,
+    const Dataset::Recipe& r, Dataset::Progress& progress, Sheet& sheet, QString& error)
 {
-  SheetReader reader{sheet, {}};
+  SheetReader reader{sheet, {}, {}, wb.date1904};
+  {
+    // Optional too: without styles, every number is a number. One the
+    // workbook names and that cannot be read is damaged.
+    QString ignored;
+    const QByteArray data = score::readZipMember(
+        file, wb.styles.isEmpty() ? stylesPart : wb.styles, ignored);
+    if(!data.isEmpty())
+      reader.formats = readCellFormats(data, sheet.stylesDamaged);
+    else if(!wb.styles.isEmpty())
+      sheet.stylesDamaged = true;
+  }
   {
     // Optional: a workbook with no text, or only inline text, has none.
     QString ignored;
@@ -548,17 +848,22 @@ bool readSheet(
       {
         Cell cell;
         CellType type;
+        int style = 0;
         {
           // Not kept while the cell is read: the reader would then copy its
           // attributes at the next element.
           const auto attributes = xml.attributes();
           cell.column = columnOfReference(attributes.value(QLatin1String("r")));
           type = cellType(attributes.value(QLatin1String("t")));
+          bool ok = false;
+          style = attributes.value(QLatin1String("s")).toInt(&ok);
+          if(!ok)
+            style = 0;
         }
         if(cell.column < 0)
           cell.column = next;
         next = cell.column + 1;
-        if(!reader.readCell(xml, type, cell))
+        if(!reader.readCell(xml, type, style, cell))
           continue;
         hasValue = true;
         width = std::max(width, cell.column + 1);
@@ -568,7 +873,10 @@ bool readSheet(
         {
           if(std::ssize(sheet.header) <= cell.column)
             sheet.header.resize(cell.column + 1);
-          sheet.header[cell.column] = reader.raw;
+          sheet.header[cell.column]
+              = cell.kind == Kind::Date
+                    ? Dataset::detail::formatIso8601(sheet.integers[cell.text], cell.integral)
+                    : reader.raw;
         }
         else if(cell.kind != Kind::Missing)
         {
@@ -690,6 +998,10 @@ buildTable(const Sheet& s, const Dataset::Recipe& recipe, QString& error)
         case Kind::Text:
           b.text(k, s.texts[c.text]);
           break;
+        case Kind::Date:
+          // As the columnar readers give their dates
+          b.text(k, Dataset::detail::formatIso8601(s.integers[c.text], c.integral));
+          break;
         case Kind::Missing:
           break;
       }
@@ -703,7 +1015,14 @@ buildTable(const Sheet& s, const Dataset::Recipe& recipe, QString& error)
                 .arg(QString::fromStdString(names[tc]));
     return {};
   }
-  return b.finalize();
+  auto t = b.finalize();
+  if(!t)
+  {
+    error = Dataset::budgetError(b.budget());
+    return {};
+  }
+  t->malformed.notes = notesOf(s);
+  return t;
 }
 
 //! The sheet named `name`, or the first one when it is empty.
@@ -722,7 +1041,8 @@ const XLSXSheet* findSheet(
 std::optional<Dataset::Probe>
 probeSheet(const QString& path, const Dataset::Recipe* hint, QString& error)
 {
-  const auto sheets = listXLSXSheets(path, error);
+  const auto wb = readWorkbook(path, error);
+  const auto& sheets = wb.sheets;
   if(sheets.empty())
     return std::nullopt;
   const XLSXSheet* sheet = &sheets.front();
@@ -738,13 +1058,14 @@ probeSheet(const QString& path, const Dataset::Recipe* hint, QString& error)
 
   Sheet s;
   Dataset::Progress progress;
-  if(!readSheet(path, *sheet, r, progress, s, error))
+  if(!readSheet(path, wb, *sheet, r, progress, s, error))
     return std::nullopt;
   auto t = buildTable(s, r, error);
   if(!t)
     return std::nullopt;
 
   auto p = Dataset::detail::probeFromTable(*t, r.format);
+  p.malformed = t->malformed;
   p.suggested.header = r.header;
   p.suggested.skipRows = r.skipRows;
   p.suggested.sheetOrDataset = sheet->name;
@@ -804,15 +1125,15 @@ Dataset::TablePtr XLSXReader::read(
 {
   try
   {
-    const auto sheets = listXLSXSheets(path, error);
-    if(sheets.empty())
+    const auto wb = readWorkbook(path, error);
+    if(wb.sheets.empty())
       return {};
-    const XLSXSheet* sheet = findSheet(sheets, recipe.sheetOrDataset, error);
+    const XLSXSheet* sheet = findSheet(wb.sheets, recipe.sheetOrDataset, error);
     if(!sheet)
       return {};
 
     Sheet s;
-    if(!readSheet(path, *sheet, recipe, progress, s, error))
+    if(!readSheet(path, wb, *sheet, recipe, progress, s, error))
       return {};
     auto t = buildTable(s, recipe, error);
     progress.set(progress.total.load(std::memory_order_relaxed),
