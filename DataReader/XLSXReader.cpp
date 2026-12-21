@@ -8,6 +8,7 @@
 #include <Dataset/Readers/Columnar.hpp>
 
 #include <QDir>
+#include <QFileInfo>
 #include <QObject>
 #include <QXmlStreamReader>
 
@@ -1117,6 +1118,26 @@ XLSXReader::reprobe(const QString& path, const Dataset::Recipe& hint, QString& e
     error = QObject::tr("The workbook could not be read");
   }
   return std::nullopt;
+}
+
+std::optional<int64_t>
+XLSXReader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
+{
+  if(recipe.timeColumn < 0 || QFileInfo{path}.size() > spanFileLimit)
+    return std::nullopt;
+  // The time column alone: no other column kept. Sorted: as stored, a time
+  // that goes back would take the time before it, not be an extreme.
+  Dataset::Recipe r = recipe;
+  r.columns = {recipe.timeColumn};
+  r.order = Dataset::RowOrder::Sorted;
+  constexpr int64_t cap = Dataset::detail::spanScanRows;
+  r.maxRows = r.maxRows >= 0 ? std::min(r.maxRows, cap + 1) : cap + 1;
+  Dataset::Progress progress;
+  QString error;
+  const auto t = read(path, r, progress, error);
+  if(!t || t->time.empty() || t->rows > cap)
+    return std::nullopt;
+  return Dataset::detail::spanBetween(t->time[0], t->time[t->time.size() - 1]);
 }
 
 Dataset::TablePtr XLSXReader::read(

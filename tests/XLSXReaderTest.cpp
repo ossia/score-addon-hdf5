@@ -899,6 +899,66 @@ TEST_CASE("an .xlsx header of dates names its columns by them", "[addons][xlsx]"
   CHECK(names(*readSheet(file)) == std::vector<std::string>{"city", "2024-01-01", "45292"});
 }
 
+// Over 1 MiB, a file is not read whole for its time span on a drop: the
+// time column of a workbook is, up to XLSXReader::spanFileLimit.
+TEST_CASE("an .xlsx over 1 MiB has its time span read", "[addons][xlsx]")
+{
+  Folder folder;
+  // Hours from 2025-01-01, out of order, the first neither the earliest nor
+  // the latest: the span is of the extremes, also of rows as stored
+  QByteArray rows = R"(<row r="1"><c r="A1" t="inlineStr"><is><t>time</t></is></c><c r="B1" t="inlineStr"><is><t>v</t></is></c></row>)";
+  constexpr int count = 20000;
+  rows.reserve(count * 80);
+  for(int i = 0; i < count; i++)
+  {
+    const int hour = (i * 7919 + count / 4) % count;
+    const QByteArray r = QByteArray::number(i + 2);
+    rows += "<row r=\"" + r + "\"><c r=\"A" + r + "\" s=\"1\"><v>"
+            + QByteArray::number(45658. + hour / 24., 'g', 17) + "</v></c><c r=\"B" + r
+            + "\"><v>" + QByteArray::number(i) + "</v></c></row>";
+  }
+  const auto file = folder.styledSheet(
+      "big.xlsx", "", R"(<xf numFmtId="0"/><xf numFmtId="22"/>)", rows, false, 0);
+  REQUIRE(QFileInfo{file}.size() > 1024 * 1024);
+
+  DataReader::XLSXReader reader;
+  QString error;
+  const auto p = reader.probe(file, error);
+  REQUIRE(p);
+  REQUIRE(p->suggested.timeColumn == 0);
+  constexpr int64_t hour = 3'600'000'000'000;
+  CHECK(reader.timeSpan(file, p->suggested) == (count - 1) * hour);
+  Recipe stored = p->suggested;
+  stored.order = Dataset::RowOrder::AsStored;
+  CHECK(reader.timeSpan(file, stored) == (count - 1) * hour);
+}
+
+// One cell in the last column, and rows enough: a small file that would be a
+// table of gigabytes.
+TEST_CASE("an .xlsx sheet too large as a table is an error", "[addons][xlsx]")
+{
+  Folder folder;
+  QByteArray rows = R"(<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>1</v></c></row>)";
+  constexpr int count = 17000;
+  rows.reserve(count * 64);
+  for(int i = 2; i <= count; i++)
+  {
+    const QByteArray r = QByteArray::number(i);
+    rows += "<row r=\"" + r + "\"><c r=\"A" + r + "\"><v>1</v></c></row>";
+  }
+  const auto file = folder.oneSheet("far.xlsx", rows);
+  Recipe r;
+  r.header = false;
+  QString error;
+  CHECK(!readSheet(file, r, &error));
+  checkError(error, folder);
+  // Some of its columns are no more than they hold
+  r.columns = {0, 16383};
+  const auto t = readSheet(file, r);
+  CHECK(t->rows == count);
+  CHECK(column(*t, 1)[0] == 1.f);
+}
+
 // One shared text of 32 KiB in each of 2048 cells: a few KiB zipped, 64 MiB
 // once each cell has its text. Refused past a budget of 16 MiB, read under
 // the default one.

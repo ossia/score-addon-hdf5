@@ -85,8 +85,16 @@ public:
   {
     return {.header = true, .skipRows = true};
   }
+  //! The time column alone read, in workbooks up to spanFileLimit: the
+  //! sheet's XML is read whole.
+  std::optional<int64_t>
+  timeSpan(const QString& path, const Dataset::Recipe& recipe) const override;
   Dataset::TablePtr read(
       const QString& path, const Dataset::Recipe& recipe, Dataset::Progress& progress,
       QString& error) const override;
+
+  //! The largest workbook whose time span is read: its sheets compress
+  //! about tenfold.
+  static constexpr int64_t spanFileLimit = 16 * 1024 * 1024;
 };
 }
