@@ -284,6 +284,45 @@ TEST_CASE("an .xlsx drops as a Dataset, the same as its .csv", "[addons][xlsx][d
   });
 }
 
+// Excel stores a date as a number of days, marked a date only by the
+// cell's format: dropped, it is the time of the rows, as the dates of a CSV
+// file are.
+TEST_CASE("an .xlsx of dates drops timed by them, the same as its .csv", "[addons][xlsx][drop][app]")
+{
+  score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
+    auto* doc = score::test::new_document(ctx);
+    REQUIRE(doc);
+    noImportDialog(ctx);
+    Folder folder;
+
+    // Ten days, in descending order as the USGS feed lists them
+    const auto file = folder.styledSheet(
+        "quakes.xlsx", R"(<numFmt numFmtId="165" formatCode="YYYY-MM-DD HH:MM:SS"/>)",
+        R"(<xf numFmtId="0"/><xf numFmtId="165"/>)", R"(
+<row r="1"><c r="A1" t="inlineStr"><is><t>time</t></is></c><c r="B1" t="inlineStr"><is><t>mag</t></is></c></row>
+<row r="2"><c r="A2" s="1"><v>45667.75</v></c><c r="B2"><v>2.5</v></c></row>
+<row r="3"><c r="A3" s="1"><v>45662.5</v></c><c r="B3"><v>4</v></c></row>
+<row r="4"><c r="A4" s="1"><v>45657.75</v></c><c r="B4"><v>1.5</v></c></row>)");
+    const auto xlsx = drop(*doc, file);
+    REQUIRE(xlsx.dataset);
+    const auto& r = xlsx.dataset->recipe();
+    CHECK(r.timeColumn == 0);
+    CHECK(r.timeUnit == Dataset::TimeUnit::Iso8601);
+    const auto fromXLSX = table(xlsx);
+    REQUIRE(fromXLSX->rows == 3);
+    CHECK(fromXLSX->time.back() - fromXLSX->time.front() == 10 * 86'400'000'000'000);
+
+    const auto csv = drop(
+        *doc, folder.file(
+                  "quakes.csv", "time,mag\n2025-01-10T18:00:00Z,2.5\n"
+                                "2025-01-05T12:00:00Z,4\n2024-12-31T18:00:00Z,1.5\n"));
+    REQUIRE(csv.dataset);
+    CHECK(csv.dataset->recipe().timeColumn == r.timeColumn);
+    CHECK(csv.dataset->recipe().timeUnit == r.timeUnit);
+    CHECK(Dataset::sameContents(*fromXLSX, *table(csv)));
+  });
+}
+
 TEST_CASE("an .xlsx of several sheets drops the sheet picked", "[addons][xlsx][drop][app]")
 {
   score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
