@@ -577,3 +577,37 @@ TEST_CASE("HDF5: integers float32 does not hold are kept exactly", "[addons][hdf
   CHECK(t->columns[0].exact == -1);
   CHECK(t->numeric(0, 1)[0] == float(18'446'744'073'709'551'615.));
 }
+
+// Written by a recorder just opened: no row yet, of a dimension that grows.
+TEST_CASE("an HDF5 dataset without rows", "[addons][hdf5]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("new.h5");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    HighFive::DataSetCreateProps chunked;
+    chunked.add(HighFive::Chunking({16, 3}));
+    f.createDataSet<float>(
+        "/log", HighFive::DataSpace({0, 3}, {HighFive::DataSpace::UNLIMITED, 3}), chunked);
+  }
+  DataReader::HDF5Reader reader;
+  CHECK(reader.canStream());
+  QString error;
+  const auto p = reader.probe(path, error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  CHECK(p->names.size() == 3);
+  CHECK(p->preview.empty());
+  for(const int tc : {-1, 0})
+  {
+    Dataset::Recipe r = p->suggested;
+    r.timeColumn = tc;
+    const auto t = read(path, r, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    CHECK(t->rows == 0);
+    CHECK(reader.memoryEstimate(path, r) == 0);
+    CHECK_FALSE(reader.timeSpan(path, r));
+  }
+}

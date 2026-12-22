@@ -493,3 +493,56 @@ TEST_CASE(
     QFile::remove(path);
   }
 }
+
+// The orders that need no sort play from the file as they read whole
+TEST_CASE("HDF5 / NetCDF stream: every order of rows read as when loaded", "[addons][hdf5][netcdf][stream]")
+{
+  QTemporaryDir dir{scratchDir() + QStringLiteral("/hdf5-stream-XXXXXX")};
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath(QStringLiteral("late.h5"));
+  std::vector<std::vector<int64_t>> rows;
+  // Every 7th row is late
+  for(int64_t r = 0; r < 1000; r++)
+    rows.push_back({r % 7 == 6 ? r - 5 : r, r});
+  {
+    HDF5Serial serial;
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet("/v", rows);
+  }
+  HDF5Reader hdf5;
+  NetCDFReader netcdf;
+  hdf5.blockRows = netcdf.blockRows = 100;
+  const auto check = [&](auto& reader, RowOrder order) {
+    Recipe r;
+    r.format = reader.format();
+    r.sheetOrDataset = QStringLiteral("/v");
+    r.timeColumn = 0;
+    r.timeUnit = TimeUnit::Milliseconds;
+    r.order = order;
+    Progress p;
+    QString error;
+    const auto t = reader.read(path, r, p, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    if(streamable(order))
+      sameAsFull(reader, path, r);
+    return t;
+  };
+  for(const auto order : {RowOrder::AsStored, RowOrder::SkipLate,
+                          RowOrder::AsStoredReversed, RowOrder::SkipLateReversed})
+  {
+    INFO("order " << int(order));
+    const auto a = check(hdf5, order);
+    const auto b = check(netcdf, order);
+    // Reversed, the late rows are those before them in the file
+    if(order == RowOrder::SkipLate)
+      CHECK(a->rows == 1000 - 142);
+    if(forwardOrder(order) == RowOrder::AsStored)
+      CHECK(a->rows == 1000);
+    CHECK(a->rows == b->rows);
+    CHECK(a->time == b->time);
+    REQUIRE(a->columns.size() == b->columns.size());
+    CHECK(a->numeric(0, 0)[0] == (isReversed(order) ? 999.f : 0.f));
+    CHECK(b->numeric(0, 0)[0] == a->numeric(0, 0)[0]);
+  }
+}
