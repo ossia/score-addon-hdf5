@@ -74,7 +74,9 @@ QString readRichText(QXmlStreamReader& xml)
   return text;
 }
 
-std::vector<QString> readSharedStrings(const QByteArray& data)
+//! @p damaged: the part ends before it should, or is not XML: the strings
+//! read until then.
+std::vector<QString> readSharedStrings(const QByteArray& data, bool& damaged)
 {
   std::vector<QString> strings;
   QXmlStreamReader xml{data};
@@ -83,6 +85,7 @@ std::vector<QString> readSharedStrings(const QByteArray& data)
     if(xml.readNext() == QXmlStreamReader::StartElement && xml.name() == u"si")
       strings.push_back(readRichText(xml));
   }
+  damaged = xml.hasError();
   return strings;
 }
 
@@ -168,6 +171,9 @@ struct Sheet
   //! The styles part could not be read whole, or numbers have a style it
   //! does not have: dates among them read as numbers.
   bool stylesDamaged{};
+  //! The shared strings could not be read whole, or cells refer to one it
+  //! does not have: their text is missing.
+  bool textsDamaged{};
 
   int64_t rowCount() const noexcept { return int64_t(rows.size()) - 1; }
 };
@@ -180,6 +186,10 @@ std::vector<std::string> notesOf(const Sheet& s)
   if(s.stylesDamaged)
     notes.push_back(
         QObject::tr("The workbook's styles could not be read: dates may show as numbers")
+            .toStdString());
+  if(s.textsDamaged)
+    notes.push_back(
+        QObject::tr("Part of the workbook's text could not be read: some text cells are empty")
             .toStdString());
   return notes;
 }
@@ -372,8 +382,12 @@ struct SheetReader
       case CellType::Shared: {
         bool ok = false;
         const int index = QStringView{value}.trimmed().toInt(&ok);
-        if(!ok || index < 0 || std::size_t(index) >= shared.size()
-           || sheet.texts[index].empty())
+        if(!ok || index < 0 || std::size_t(index) >= shared.size())
+        {
+          sheet.textsDamaged = true;
+          return false;
+        }
+        if(sheet.texts[index].empty())
           return false;
         const int col = cell.column;
         cell = shared[index];
@@ -747,7 +761,7 @@ bool readSheet(
     const QByteArray data = score::readZipMember(file, sharedStringsPart, ignored);
     if(!data.isEmpty())
     {
-      const auto strings = readSharedStrings(data);
+      const auto strings = readSharedStrings(data, sheet.textsDamaged);
       sheet.texts.reserve(strings.size());
       reader.shared.reserve(strings.size());
       for(const auto& text : strings)

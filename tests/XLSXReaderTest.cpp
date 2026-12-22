@@ -889,6 +889,46 @@ TEST_CASE("an .xlsx of damaged styles reads, and says so", "[addons][xlsx][damag
   CHECK(m->value(0, 0) == ossia::value{45292});
 }
 
+// Shared strings cut short: the cells whose text is not there are empty, and
+// the table and the probe say so; with damaged styles too, both are said.
+TEST_CASE("an .xlsx of damaged shared strings reads, and says so", "[addons][xlsx][damaged]")
+{
+  Folder folder;
+  const QString stylesNote
+      = QStringLiteral("The workbook's styles could not be read: dates may show as numbers");
+  const QString textNote = QStringLiteral(
+      "Part of the workbook's text could not be read: some text cells are empty");
+  const auto notes = [](const Dataset::MalformedRecords& m) {
+    return Dataset::malformedText(m);
+  };
+
+  const auto whole
+      = readSheet(folder.textAndDate("whole.xlsx", Folder::wholeStrings, Folder::wholeStyles));
+  CHECK(notes(whole->malformed).isEmpty());
+
+  // Cut in the second string: the third is not there
+  const QString text = folder.textAndDate(
+      "text.xlsx", "<sst><si><t>day</t></si><si><t>na", Folder::wholeStyles);
+  const auto x = readSheet(text);
+  CHECK(notes(x->malformed) == textNote);
+  {
+    DataReader::XLSXReader reader;
+    QString error;
+    const auto p = reader.probe(text, error);
+    REQUIRE(p);
+    CHECK(notes(p->malformed) == textNote);
+  }
+  CHECK(x->value(0, 0) == whole->value(0, 0));
+
+  // A cell of a string the part does not have, and the styles cut too
+  const QString both = folder.textAndDate(
+      "both.xlsx", "<sst><si><t>day</t></si><si><t>name</t></si></sst>",
+      R"(<styleSheet><cellXfs><xf numFmtId="0"/><xf num)");
+  const auto b = readSheet(both);
+  CHECK(notes(b->malformed) == stylesNote + QChar('\n') + textNote);
+  CHECK(b->value(0, 0) == ossia::value{45292});
+}
+
 TEST_CASE("an .xlsx header of dates names its columns by them", "[addons][xlsx]")
 {
   Folder folder;
