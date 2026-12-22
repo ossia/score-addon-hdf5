@@ -456,6 +456,44 @@ TEST_CASE("an HDF5 dataset that says it holds more than the memory budget", "[ad
   CHECK(w->rows == large);
 }
 
+// Integers past float32 keep an int64 each too: 12 bytes a value, not 4.
+// Estimated as such, a file that holds 4 bytes a value under the budget
+// but not 12 plays from the file instead of being read whole and refused.
+TEST_CASE(
+    "an HDF5 dataset of large integers counts their exact values",
+    "[addons][hdf5][limits]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("ids.h5");
+  constexpr int64_t rows = int64_t(1) << 20;
+  {
+    std::vector<int64_t> ids(static_cast<std::size_t>(rows));
+    for(int64_t i = 0; i < rows; i++)
+      ids[std::size_t(i)] = (int64_t(1) << 40) + i;
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet("/ids", ids);
+  }
+
+  DataReader::HDF5Reader reader;
+  Dataset::Recipe r;
+  r.format = reader.format();
+  r.sheetOrDataset = "/ids";
+  r.timeColumn = -1;
+  CHECK(reader.memoryEstimate(path, r) == rows * 12);
+
+  // 8 MiB: the 4 MiB of their floats fit, not the 12 MiB with their values
+  struct Budget
+  {
+    Budget() { Dataset::detail::setMemoryBudget(int64_t(8) << 20); }
+    ~Budget() { Dataset::detail::setMemoryBudget(Dataset::detail::defaultMemoryBudget); }
+  } budget;
+  CHECK(reader.memoryEstimate(path, r) > Dataset::detail::tableLimit());
+  QString error;
+  CHECK(!read(path, r, error));
+  CHECK(error.contains("budget"));
+}
+
 TEST_CASE("an HDF5 dataset compressed with deflate", "[addons][hdf5]")
 {
   CHECK(H5Zfilter_avail(H5Z_FILTER_DEFLATE) > 0);
@@ -576,4 +614,38 @@ TEST_CASE("HDF5: integers float32 does not hold are kept exactly", "[addons][hdf
   REQUIRE(t);
   CHECK(t->columns[0].exact == -1);
   CHECK(t->numeric(0, 1)[0] == float(18'446'744'073'709'551'615.));
+}
+
+// Written by a recorder just opened: no row yet, of a dimension that grows.
+TEST_CASE("an HDF5 dataset without rows", "[addons][hdf5]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("new.h5");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    HighFive::DataSetCreateProps chunked;
+    chunked.add(HighFive::Chunking({16, 3}));
+    f.createDataSet<float>(
+        "/log", HighFive::DataSpace({0, 3}, {HighFive::DataSpace::UNLIMITED, 3}), chunked);
+  }
+  DataReader::HDF5Reader reader;
+  CHECK(reader.canStream());
+  QString error;
+  const auto p = reader.probe(path, error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  CHECK(p->names.size() == 3);
+  CHECK(p->preview.empty());
+  for(const int tc : {-1, 0})
+  {
+    Dataset::Recipe r = p->suggested;
+    r.timeColumn = tc;
+    const auto t = read(path, r, error);
+    INFO(error.toStdString());
+    REQUIRE(t);
+    CHECK(t->rows == 0);
+    CHECK(reader.memoryEstimate(path, r) == 0);
+    CHECK_FALSE(reader.timeSpan(path, r));
+  }
 }
