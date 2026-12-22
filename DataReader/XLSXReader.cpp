@@ -5,6 +5,7 @@
 #include <ossia/detail/hash_map.hpp>
 #include <ossia/math/safe_math.hpp>
 
+#include <Dataset/Reader.hpp>
 #include <Dataset/Readers/Columnar.hpp>
 
 #include <QDir>
@@ -74,7 +75,9 @@ QString readRichText(QXmlStreamReader& xml)
   return text;
 }
 
-std::vector<QString> readSharedStrings(const QByteArray& data)
+//! @p damaged: the part ends before it should, or is not XML: the strings
+//! read until then.
+std::vector<QString> readSharedStrings(const QByteArray& data, bool& damaged)
 {
   std::vector<QString> strings;
   QXmlStreamReader xml{data};
@@ -83,6 +86,7 @@ std::vector<QString> readSharedStrings(const QByteArray& data)
     if(xml.readNext() == QXmlStreamReader::StartElement && xml.name() == u"si")
       strings.push_back(readRichText(xml));
   }
+  damaged = xml.hasError();
   return strings;
 }
 
@@ -163,11 +167,16 @@ struct Sheet
   std::vector<std::string> texts;
   //! Integers past 2^53, exact; dates in nanoseconds
   std::vector<int64_t> integers;
+  //! What the workbook's XML, texts and cells take while it is read
+  Dataset::detail::DecodeBudget budget;
   int columns{};
 
   //! The styles part could not be read whole, or numbers have a style it
   //! does not have: dates among them read as numbers.
   bool stylesDamaged{};
+  //! The shared strings could not be read whole, or cells refer to one it
+  //! does not have: their text is missing.
+  bool textsDamaged{};
 
   int64_t rowCount() const noexcept { return int64_t(rows.size()) - 1; }
 };
@@ -180,6 +189,10 @@ std::vector<std::string> notesOf(const Sheet& s)
   if(s.stylesDamaged)
     notes.push_back(
         QObject::tr("The workbook's styles could not be read: dates may show as numbers")
+            .toStdString());
+  if(s.textsDamaged)
+    notes.push_back(
+        QObject::tr("Part of the workbook's text could not be read: some text cells are empty")
             .toStdString());
   return notes;
 }
@@ -218,6 +231,7 @@ void classify(std::string_view s, Cell& c, Sheet& sheet)
       {
         c.wide = true;
         c.text = uint32_t(sheet.integers.size());
+        sheet.budget.charge(int64_t(sizeof(int64_t)));
         sheet.integers.push_back(*i);
       }
   }
@@ -323,6 +337,7 @@ struct SheetReader
               = formats[style] == XLSXNumberFormat::Date && *ns % nsPerDay == 0;
           cell.wide = false;
           cell.text = uint32_t(sheet.integers.size());
+          sheet.budget.charge(int64_t(sizeof(int64_t)));
           sheet.integers.push_back(*ns);
         }
         break;
@@ -372,8 +387,12 @@ struct SheetReader
       case CellType::Shared: {
         bool ok = false;
         const int index = QStringView{value}.trimmed().toInt(&ok);
-        if(!ok || index < 0 || std::size_t(index) >= shared.size()
-           || sheet.texts[index].empty())
+        if(!ok || index < 0 || std::size_t(index) >= shared.size())
+        {
+          sheet.textsDamaged = true;
+          return false;
+        }
+        if(sheet.texts[index].empty())
           return false;
         const int col = cell.column;
         cell = shared[index];
@@ -404,6 +423,7 @@ struct SheetReader
         if(cell.kind == Kind::Text)
         {
           cell.text = uint32_t(sheet.texts.size());
+          sheet.budget.charge(int64_t(sizeof(std::string) + raw.size()));
           sheet.texts.push_back(raw);
         }
         else if(type == CellType::Number)
@@ -747,7 +767,23 @@ bool readSheet(
     const QByteArray data = score::readZipMember(file, sharedStringsPart, ignored);
     if(!data.isEmpty())
     {
-      const auto strings = readSharedStrings(data);
+      if(!sheet.budget.charge(data.size()))
+      {
+        error = Dataset::budgetError(sheet.budget);
+        return false;
+      }
+      const auto strings = readSharedStrings(data, sheet.textsDamaged);
+      // The texts as read, then as kept with a cell each
+      int64_t bytes
+          = int64_t(strings.size())
+            * int64_t(sizeof(QString) + sizeof(std::string) + 2 * sizeof(Cell));
+      for(const auto& text : strings)
+        bytes += 3 * int64_t(text.size());
+      if(!sheet.budget.charge(bytes))
+      {
+        error = Dataset::budgetError(sheet.budget);
+        return false;
+      }
       sheet.texts.reserve(strings.size());
       reader.shared.reserve(strings.size());
       for(const auto& text : strings)
@@ -765,7 +801,16 @@ bool readSheet(
   const QByteArray data = score::readZipMember(file, xsheet.member, zipError);
   if(data.isEmpty())
   {
-    error = QObject::tr("Sheet %1 could not be read").arg(xsheet.name);
+    // What is wrong, not where the file is: the drop handler names it
+    zipError.replace(file, QObject::tr("the workbook"));
+    error = zipError.isEmpty()
+                ? QObject::tr("Sheet %1 could not be read").arg(xsheet.name)
+                : QObject::tr("Sheet %1 could not be read: %2").arg(xsheet.name, zipError);
+    return false;
+  }
+  if(!sheet.budget.charge(data.size()))
+  {
+    error = Dataset::budgetError(sheet.budget);
     return false;
   }
 
@@ -807,8 +852,12 @@ bool readSheet(
         // What the sheet says it spans, no more than the memory budget holds
         const auto hintCells = std::min<std::size_t>(
             maxHintCells, std::size_t(Dataset::detail::decodeLimit()) / sizeof(Cell));
-        if(std::size_t(lastCol + 1) * rows <= hintCells)
+        const int64_t bytes = int64_t(
+            std::size_t(lastCol + 1) * rows * sizeof(Cell)
+            + (rows + 1) * sizeof(std::size_t));
+        if(std::size_t(lastCol + 1) * rows <= hintCells && bytes <= sheet.budget.room())
         {
+          sheet.budget.charge(bytes);
           sheet.rows.reserve(rows + 1);
           sheet.cells.reserve(std::size_t(lastCol + 1) * rows);
         }
@@ -900,6 +949,30 @@ bool readSheet(
     }
     if(r.maxRows == 0)
       return true;
+    // Charged before the cells grow, as they would grow
+    if(const std::size_t needed = sheet.cells.size() + row.size();
+       needed > sheet.cells.capacity())
+    {
+      const std::size_t room = std::max(needed, 2 * sheet.cells.capacity());
+      if(!sheet.budget.charge(int64_t((room - sheet.cells.capacity()) * sizeof(Cell))))
+      {
+        error = Dataset::budgetError(sheet.budget);
+        return false;
+      }
+      sheet.cells.reserve(room);
+    }
+    if(sheet.rows.size() == sheet.rows.capacity()
+       && !sheet.budget.charge(int64_t(sheet.rows.capacity() * sizeof(std::size_t))))
+    {
+      error = Dataset::budgetError(sheet.budget);
+      return false;
+    }
+    // Texts and integers of the row, charged as they were read
+    if(sheet.budget.exceeded())
+    {
+      error = Dataset::budgetError(sheet.budget);
+      return false;
+    }
     sheet.cells.insert(sheet.cells.end(), row.begin(), row.end());
     sheet.rows.push_back(sheet.cells.size());
     if(r.maxRows >= 0 && sheet.rowCount() >= r.maxRows)
