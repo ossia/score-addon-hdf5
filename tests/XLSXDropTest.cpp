@@ -761,3 +761,63 @@ TEST_CASE("a GWOSC strain file offers its strain", "[addons][hdf5][drop][app][sa
     tabs.hide();
   });
 }
+
+// A workbook whose styles and shared strings are cut short drops anyway; the
+// import dialog says, under its summary, that dates may show as numbers and
+// that text is missing, and so does the inspector of the Dataset made.
+TEST_CASE("an .xlsx of damaged styles and text drops, and says what is missing", "[addons][xlsx][drop][app][damaged]")
+{
+  score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
+    auto* doc = score::test::new_document(ctx);
+    REQUIRE(doc);
+    noImportDialog(ctx);
+    ctx.settings<Dataset::Settings::Model>().setShowImportDialog(true);
+    Folder folder;
+    const QString file = folder.textAndDate(
+        "damaged.xlsx", "<sst><si><t>day</t></si><si><t>na",
+        R"(<styleSheet><cellXfs><xf numFmtId="0"/><xf num)");
+    const QString stylesNote
+        = QStringLiteral("The workbook's styles could not be read: dates may show as numbers");
+    const QString textNote = QStringLiteral(
+        "Part of the workbook's text could not be read: some text cells are empty");
+
+    QString warning;
+    bool shown = false, accepted = false;
+    DialogAnswer answer{[&](QWidget& w) {
+      auto* d = expectDialog<Dataset::ImportDialog>(w);
+      if(!d)
+        return;
+      waitFor([&] { return !d->busy(); });
+      auto* summary = d->findChild<QLabel*>("summaryWarning");
+      auto* buttons = d->findChild<QDialogButtonBox*>();
+      if(!summary || !buttons)
+      {
+        d->reject();
+        return;
+      }
+      warning = summary->text();
+      shown = summary->isVisibleTo(d);
+      accepted = buttons->button(QDialogButtonBox::Ok)->isEnabled();
+      screenshot(*d, QStringLiteral("xlsx-damaged-import-dialog"));
+      d->accept();
+    }};
+    const auto res = drop(*doc, file);
+    CHECK(answer.asked);
+    CHECK(shown);
+    INFO(warning.toStdString());
+    CHECK(warning.contains(stylesNote));
+    CHECK(warning.contains(textNote));
+    CHECK(accepted);
+
+    REQUIRE(res.dataset);
+    const auto t = table(res);
+    CHECK(Dataset::malformedText(t->malformed) == stylesNote + QChar('\n') + textNote);
+    CHECK(t->value(0, 0) == ossia::value{45292});
+
+    Dataset::SettingsTabs tabs{*res.dataset, doc->context(), nullptr};
+    auto* label = tabs.findChild<QLabel*>(QStringLiteral("malformed"));
+    REQUIRE(label);
+    CHECK(label->isVisibleTo(&tabs));
+    CHECK(label->text() == stylesNote + QChar('\n') + textNote);
+  });
+}

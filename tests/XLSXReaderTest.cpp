@@ -889,6 +889,46 @@ TEST_CASE("an .xlsx of damaged styles reads, and says so", "[addons][xlsx][damag
   CHECK(m->value(0, 0) == ossia::value{45292});
 }
 
+// Shared strings cut short: the cells whose text is not there are empty, and
+// the table and the probe say so; with damaged styles too, both are said.
+TEST_CASE("an .xlsx of damaged shared strings reads, and says so", "[addons][xlsx][damaged]")
+{
+  Folder folder;
+  const QString stylesNote
+      = QStringLiteral("The workbook's styles could not be read: dates may show as numbers");
+  const QString textNote = QStringLiteral(
+      "Part of the workbook's text could not be read: some text cells are empty");
+  const auto notes = [](const Dataset::MalformedRecords& m) {
+    return Dataset::malformedText(m);
+  };
+
+  const auto whole
+      = readSheet(folder.textAndDate("whole.xlsx", Folder::wholeStrings, Folder::wholeStyles));
+  CHECK(notes(whole->malformed).isEmpty());
+
+  // Cut in the second string: the third is not there
+  const QString text = folder.textAndDate(
+      "text.xlsx", "<sst><si><t>day</t></si><si><t>na", Folder::wholeStyles);
+  const auto x = readSheet(text);
+  CHECK(notes(x->malformed) == textNote);
+  {
+    DataReader::XLSXReader reader;
+    QString error;
+    const auto p = reader.probe(text, error);
+    REQUIRE(p);
+    CHECK(notes(p->malformed) == textNote);
+  }
+  CHECK(x->value(0, 0) == whole->value(0, 0));
+
+  // A cell of a string the part does not have, and the styles cut too
+  const QString both = folder.textAndDate(
+      "both.xlsx", "<sst><si><t>day</t></si><si><t>name</t></si></sst>",
+      R"(<styleSheet><cellXfs><xf numFmtId="0"/><xf num)");
+  const auto b = readSheet(both);
+  CHECK(notes(b->malformed) == stylesNote + QChar('\n') + textNote);
+  CHECK(b->value(0, 0) == ossia::value{45292});
+}
+
 TEST_CASE("an .xlsx header of dates names its columns by them", "[addons][xlsx]")
 {
   Folder folder;
@@ -971,6 +1011,57 @@ TEST_CASE("an .xlsx read of no rows has none", "[addons][xlsx]")
     r.maxRows = rows;
     CHECK(readSheet(file, r)->rows == rows);
   }
+}
+
+// 20000 rows of 10 numbers: under a MiB once a table, several as XML and as
+// the cells read from it. Those count against the budget too.
+TEST_CASE(
+    "XLSX: the cells of a sheet count against the budget while it is read",
+    "[xlsx][limits]")
+{
+  Folder folder;
+  constexpr int n = 20000;
+  QByteArray rows;
+  rows.reserve(n * 200);
+  for(int r = 1; r <= n; r++)
+  {
+    rows += "<row r=\"" + QByteArray::number(r) + "\">";
+    for(int c = 0; c < 10; c++)
+      rows += "<c r=\"" + QByteArray(1, char('A' + c)) + QByteArray::number(r) + "\"><v>"
+              + QByteArray::number(r * 10 + c) + "</v></c>";
+    rows += "</row>";
+  }
+  const auto file = folder.zip(
+      "numbers.xlsx",
+      {{"xl/workbook.xml", workbook(R"(<sheet name="Data" sheetId="1" r:id="rId1"/>)")},
+       {"xl/_rels/workbook.xml.rels",
+        relationships(relationship("rId1", sheetRel, "worksheets/sheet1.xml"))},
+       {"xl/worksheets/sheet1.xml", worksheet(rows)}});
+
+  DataReader::XLSXReader reader;
+  Recipe r;
+  r.header = false;
+  r.timeColumn = -1;
+  Dataset::Progress progress;
+  QString error;
+  {
+    struct Budget
+    {
+      Budget() { Dataset::detail::setMemoryBudget(int64_t(2) << 20); }
+      ~Budget()
+      {
+        Dataset::detail::setMemoryBudget(Dataset::detail::defaultMemoryBudget);
+      }
+    } budget;
+    CHECK(!reader.read(file, r, progress, error));
+    INFO(error.toStdString());
+    CHECK(error.contains("memory budget"));
+  }
+  error.clear();
+  auto t = reader.read(file, r, progress, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  CHECK(t->rows == n);
 }
 
 // One shared text of 32 KiB in each of 2048 cells: a few KiB zipped, 64 MiB
