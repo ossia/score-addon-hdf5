@@ -2,6 +2,8 @@
 
 #include <Dataset/Readers/Columnar.hpp>
 #include <DataReader/HDF5Walk.hpp>
+#include <Dataset/Readers/MappedFile.hpp>
+#include <DataReader/HDF5ChunkCache.hpp>
 #include <DataReader/HDF5Serial.hpp>
 #include <DataReader/IncludeH5.hpp>
 #include <highfive/highfive.hpp>
@@ -11,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <new>
 #include <utility>
 
@@ -75,6 +78,8 @@ std::vector<QString> listDatasets(const HighFive::File& f, QString& error)
   return res;
 }
 
+QString describe(const std::exception& e);
+
 //! A dataset that reads as a table
 struct Opened
 {
@@ -88,18 +93,6 @@ struct Opened
   std::string name;
 };
 
-//! Calls @p f with the type that holds the values of @p o: integers are read
-//! as such, so that nanoseconds since the epoch, or ids, stay exact.
-template <typename F>
-auto withType(const Opened& o, F&& f)
-{
-  if(o.wide)
-    return f.template operator()<uint64_t>();
-  if(o.integral)
-    return f.template operator()<int64_t>();
-  return f.template operator()<double>();
-}
-
 std::optional<Opened>
 openDataset(const HighFive::File& f, const QString& qpath, QString& error)
 {
@@ -108,7 +101,7 @@ openDataset(const HighFive::File& f, const QString& qpath, QString& error)
   try
   {
     if(f.getObjectType(path) == HighFive::ObjectType::Dataset)
-      ds = f.getDataSet(path);
+      ds = openDataSetCached(f, path);
   }
   catch(const std::exception&)
   {
@@ -171,12 +164,42 @@ std::optional<int64_t> toTime(T v, Dataset::TimeUnit unit) noexcept
     return Dataset::toNanoseconds(double(v), unit);
 }
 
-// Integers are read as int64 so that a time column of nanoseconds since the
-// epoch stays exact; everything else as double.
+//! The bytes of @p rows rows of @p cols float columns and a time once read;
+//! the largest int64 when they do not fit one
+int64_t tableBytes(int64_t rows, int64_t cols, bool time) noexcept
+{
+  const int64_t row = cols * int64_t(sizeof(float)) + (time ? int64_t(sizeof(int64_t)) : 0);
+  int64_t bytes{};
+  if(rows < 0 || Dataset::detail::mul_overflow(rows, row, &bytes))
+    return std::numeric_limits<int64_t>::max();
+  return bytes;
+}
+
+//! The rows a recipe reads of a dataset.
+int64_t rowsRead(const Opened& o, const Dataset::Recipe& recipe) noexcept
+{
+  return recipe.maxRows >= 0 ? std::min(recipe.maxRows, o.rows) : o.rows;
+}
+
+//! Calls @p f with the type that holds the values of @p o: integers are read
+//! as such, so that nanoseconds since the epoch, or ids, stay exact.
+template <typename F>
+auto withType(const Opened& o, F&& f)
+{
+  if(o.wide)
+    return f.template operator()<uint64_t>();
+  if(o.integral)
+    return f.template operator()<int64_t>();
+  return f.template operator()<double>();
+}
+
+//! Rows [begin, end) of the dataset as a table. @p blockOnly: a part of the
+//! file being streamed, which may have no row with a time.
 template <typename T>
 Dataset::TablePtr readTable(
-    const Opened& o, const Dataset::Recipe& recipe, Dataset::Progress& progress,
-    QString& error, HDF5Serial& serial)
+    const Opened& o, const Dataset::Recipe& recipe, int64_t begin, int64_t end,
+    Dataset::Progress& progress, QString& error, HDF5Serial& serial,
+    bool blockOnly = false)
 {
   const int tc = recipe.timeColumn;
   if(tc >= o.cols)
@@ -185,7 +208,20 @@ Dataset::TablePtr readTable(
     return {};
   }
   const auto cols = Dataset::detail::selectedColumns(recipe, int(o.cols));
-  const int64_t rows = recipe.maxRows >= 0 ? std::min(recipe.maxRows, o.rows) : o.rows;
+  const int64_t rows = end - begin;
+  // The rows the file says it has, before anything is reserved for them
+  if(const int64_t bytes = tableBytes(rows, int64_t(cols.size()), tc >= 0);
+     bytes > Dataset::detail::tableLimit())
+  {
+    error = QObject::tr(
+                "%1 says it holds %2 rows, %3 bytes once read, past the memory budget "
+                "of %4 bytes (Settings > Data)")
+                .arg(QString::fromStdString(o.name))
+                .arg(rows)
+                .arg(bytes)
+                .arg(Dataset::detail::tableLimit());
+    return {};
+  }
 
   Dataset::TableBuilder b{cols.size()};
   for(std::size_t k = 0; k < cols.size(); k++)
@@ -200,15 +236,16 @@ Dataset::TablePtr readTable(
   buf.resize(std::size_t(std::min(rows, chunk) * o.cols));
 
   int64_t withoutTime = 0;
-  progress.set(0, rows);
-  for(int64_t first = 0; first < rows; first += chunk)
+  if(!blockOnly)
+    progress.set(0, rows);
+  for(int64_t first = begin; first < end; first += chunk)
   {
     if(progress.cancelled())
     {
       error = QObject::tr("Cancelled");
       return {};
     }
-    const int64_t n = std::min(chunk, rows - first);
+    const int64_t n = std::min(chunk, end - first);
     serial.yield();
     readRows(o, first, n, buf.data());
     for(int64_t i = 0; i < n; i++)
@@ -228,10 +265,11 @@ Dataset::TablePtr readTable(
         b.number(k, double(row[cols[k]]), o.integral);
       b.endRow();
     }
-    progress.set(first + n, rows);
+    if(!blockOnly)
+      progress.set(first + n - begin, rows);
   }
 
-  if(tc >= 0 && b.rows() == 0 && withoutTime > 0)
+  if(tc >= 0 && b.rows() == 0 && withoutTime > 0 && !blockOnly)
   {
     error = QObject::tr("No cell of column %1 is a time in the chosen unit").arg(tc);
     return {};
@@ -254,9 +292,74 @@ Dataset::TablePtr readFile(
   auto o = openDataset(f, path, error);
   if(!o)
     return {};
-  return o->integral ? readTable<int64_t>(*o, recipe, progress, error, serial)
-                     : readTable<double>(*o, recipe, progress, error, serial);
+  const int64_t rows = rowsRead(*o, recipe);
+  return withType(*o, [&]<typename T>() {
+    return readTable<T>(*o, recipe, 0, rows, progress, error, serial);
+  });
 }
+
+//! The dataset of @p recipe in @p f: its path, or the first one.
+std::optional<Opened>
+openRecipe(const HighFive::File& f, const Dataset::Recipe& recipe, QString& error)
+{
+  QString path = recipe.sheetOrDataset;
+  if(path.isEmpty())
+  {
+    const auto all = listDatasets(f, error);
+    if(all.empty())
+      return std::nullopt;
+    path = all.front();
+  }
+  return openDataset(f, path, error);
+}
+
+/**
+ * @brief A streamed dataset: blocks of rows read as hyperslabs.
+ *
+ * The file stays open. Its HDF5 objects are created, used and destroyed
+ * under an HDF5Serial.
+ */
+class HDF5RowSource final : public Dataset::BlockRowSource
+{
+public:
+  std::optional<HighFive::File> file;
+  std::optional<Opened> dataset;
+  Dataset::Recipe recipe;
+  int64_t rows{};
+  int64_t blockRows{1};
+
+  ~HDF5RowSource() override
+  {
+    HDF5Serial serial;
+    dataset.reset();
+    file.reset();
+  }
+
+protected:
+  Dataset::TablePtr decodeBlock(int64_t b, QString& error) const override
+  {
+    try
+    {
+      HDF5Serial serial;
+      HighFive::SilenceHDF5 silence;
+      const int64_t begin = b * blockRows;
+      const int64_t end = std::min(rows, begin + blockRows);
+      Dataset::Progress progress;
+      return withType(*dataset, [&]<typename T>() {
+        return readTable<T>(*dataset, recipe, begin, end, progress, error, serial, true);
+      });
+    }
+    catch(const std::exception& e)
+    {
+      error = describe(e);
+    }
+    catch(...)
+    {
+      error = QObject::tr("The HDF5 file could not be read");
+    }
+    return {};
+  }
+};
 
 std::optional<Dataset::Probe>
 probeFile(const QString& file, const Dataset::Recipe* hint, QString& error)
@@ -414,6 +517,79 @@ HDF5Reader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
   {
   }
   return std::nullopt;
+}
+
+int64_t
+HDF5Reader::memoryEstimate(const QString& path, const Dataset::Recipe& recipe) const
+{
+  try
+  {
+    HDF5Serial serial;
+    HighFive::SilenceHDF5 silence;
+    const HighFive::File f{encodePath(path), HighFive::File::ReadOnly};
+    QString error;
+    auto o = openRecipe(f, recipe, error);
+    if(!o)
+      return 0;
+    const auto cols = Dataset::detail::selectedColumns(recipe, int(o->cols));
+    return tableBytes(rowsRead(*o, recipe), int64_t(cols.size()), recipe.timeColumn >= 0);
+  }
+  catch(...)
+  {
+  }
+  return 0;
+}
+
+Dataset::StreamPtr HDF5Reader::openStream(
+    const QString& path, const Dataset::Recipe& recipe, Dataset::Progress& progress,
+    QString& error) const
+{
+  try
+  {
+    auto src = std::make_shared<HDF5RowSource>();
+    {
+      HDF5Serial serial;
+      HighFive::SilenceHDF5 silence;
+      src->file.emplace(encodePath(path), HighFive::File::ReadOnly);
+      src->dataset = openRecipe(*src->file, recipe, error);
+      if(!src->dataset)
+        return {};
+      if(recipe.timeColumn >= src->dataset->cols)
+      {
+        error = QObject::tr("No time column %1").arg(recipe.timeColumn);
+        return {};
+      }
+    }
+    src->recipe = recipe;
+    src->rows = rowsRead(*src->dataset, recipe);
+    src->blockRows
+        = blockRows > 0 ? blockRows : std::max<int64_t>(64, (1 << 16) / src->dataset->cols);
+    const int64_t blocks = (src->rows + src->blockRows - 1) / src->blockRows;
+    const int64_t rows = src->rows;
+    // The blocks stop at the rows of the recipe: no limit within one
+    auto s = Dataset::BlockRowSource::index(
+        std::move(src), blocks, -1, rows, recipe.order, progress, error);
+    if(s && s->schema.rows == 0 && rows > 0 && recipe.timeColumn >= 0)
+    {
+      error = QObject::tr("No cell of column %1 is a time in the chosen unit")
+                  .arg(recipe.timeColumn);
+      return {};
+    }
+    return s;
+  }
+  catch(const std::bad_alloc&)
+  {
+    error = QObject::tr("Not enough memory to index the HDF5 file");
+  }
+  catch(const std::exception& e)
+  {
+    error = describe(e);
+  }
+  catch(...)
+  {
+    error = QObject::tr("The HDF5 file could not be read");
+  }
+  return {};
 }
 
 Dataset::TablePtr HDF5Reader::read(
