@@ -436,6 +436,31 @@ TEST_CASE("NetCDF: the time span of a column not in time order", "[addons][netcd
     CHECK(*hi - *lo == span);
     CHECK(reader.timeSpan(path, r) == std::optional<int64_t>{span});
   }
+
+  // As stored, the first column of the variable (after the coordinate) as
+  // the time: the rows in their order, those after the 100 s one playing at
+  // it; streamed alike, without a sort
+  r.timeColumn = 1;
+  r.order = Dataset::RowOrder::AsStored;
+  QString error;
+  const auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->rows == n);
+  CHECK(t->time[n / 2] == 100'000'000'000);
+  CHECK(t->time[n / 2 + 1] == 100'000'000'000);
+  CHECK(t->time[n - 1] == 100'000'000'000);
+  CHECK(t->time[n / 2 - 1] == int64_t(n / 2 - 1) * 1'000'000);
+  CHECK(t->numeric(1, n / 2 + 1)[0] == float(n / 2 + 1));
+  r.format = reader.format();
+  reader.blockRows = 1000;
+  Dataset::Progress p;
+  const auto s = reader.openStream(path, r, p, error);
+  INFO(error.toStdString());
+  REQUIRE(s);
+  CHECK(s->schema.time == t->time);
+  r.order = Dataset::RowOrder::Sorted;
+  CHECK(!reader.openStream(path, r, p, error));
 }
 
 // Two times that each fit in int64 nanoseconds can be more than 2^63 apart:
