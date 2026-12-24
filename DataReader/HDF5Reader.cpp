@@ -1,10 +1,12 @@
 #include "HDF5Reader.hpp"
 
 #include <Dataset/Readers/Columnar.hpp>
-#include <DataReader/HDF5Walk.hpp>
 #include <Dataset/Readers/MappedFile.hpp>
+
+#include <DataReader/HDF5Parts.hpp>
 #include <DataReader/HDF5ChunkCache.hpp>
 #include <DataReader/HDF5Serial.hpp>
+#include <DataReader/HDF5Walk.hpp>
 #include <DataReader/IncludeH5.hpp>
 #include <highfive/highfive.hpp>
 
@@ -22,8 +24,6 @@ namespace DataReader
 namespace
 {
 using Dataset::detail::ColumnarTable;
-//! More columns are not a table
-constexpr int64_t maxPartColumns = 65536;
 
 std::string encodePath(const QString& path)
 {
@@ -37,9 +37,10 @@ bool isNumeric(const HighFive::DataType& t)
 }
 
 template <typename Node>
-void walk(const Node& node, const std::string& prefix, std::vector<QString>& out, int depth)
+void walk(const Node& node, const std::string& prefix, std::vector<HDF5Part>& out,
+    HDF5GroupPath& groups)
 {
-  if(depth > HDF5GroupPath::maxDepth)
+  if(!groups.enter(node.getId()))
     return;
   for(const auto& name : node.listObjectNames())
   {
@@ -49,13 +50,14 @@ void walk(const Node& node, const std::string& prefix, std::vector<QString>& out
       switch(node.getObjectType(name))
       {
         case HighFive::ObjectType::Group:
-          walk(node.getGroup(name), path, out, depth + 1);
+          walk(node.getGroup(name), path, out, groups);
           break;
         case HighFive::ObjectType::Dataset: {
           const auto ds = node.getDataSet(name);
-          const auto dims = ds.getDimensions().size();
-          if((dims == 1 || dims == 2) && isNumeric(ds.getDataType()))
-            out.push_back(QString::fromStdString(path));
+          const auto dims = ds.getDimensions();
+          const auto type = ds.getDataType();
+          if((dims.size() == 1 || dims.size() == 2) && isNumeric(type))
+            out.push_back(makePart(path, dims, type));
           break;
         }
         default:
@@ -67,14 +69,35 @@ void walk(const Node& node, const std::string& prefix, std::vector<QString>& out
       // A dangling or external link: not a table of this file
     }
   }
+  groups.leave();
 }
 
-std::vector<QString> listDatasets(const HighFive::File& f, QString& error)
+//! By path, group by group
+std::vector<HDF5Part> listDatasets(const HighFive::File& f, QString& error)
 {
-  std::vector<QString> res;
-  walk(f, std::string{}, res, 0);
+  std::vector<HDF5Part> res;
+  HDF5GroupPath groups;
+  walk(f.getGroup("/"), std::string{}, res, groups);
   if(res.empty())
     error = QObject::tr("The file has no dataset of numbers in one or two dimensions");
+  return res;
+}
+
+//! The datasets a probe suggests, the first that reads: those of the most
+//! values first, by path among as many. Files hold metadata, masks and
+//! indices besides their data, often under names that come first (/meta,
+//! /quality before /strain). Those of too many columns come last.
+std::vector<const HDF5Part*> largestFirst(const std::vector<HDF5Part>& parts)
+{
+  std::vector<const HDF5Part*> res;
+  res.reserve(parts.size());
+  for(const auto& p : parts)
+    res.push_back(&p);
+  std::ranges::stable_sort(res, [](const HDF5Part* a, const HDF5Part* b) {
+    if(a->readable() != b->readable())
+      return a->readable();
+    return a->values() > b->values();
+  });
   return res;
 }
 
@@ -90,6 +113,8 @@ struct Opened
   bool integral{};
   //! Unsigned integers of 64 bits: more than int64 holds
   bool wide{};
+  //! Integers of 32 bits or more: past float32, kept exactly too
+  bool exact{};
   std::string name;
 };
 
@@ -134,6 +159,7 @@ openDataset(const HighFive::File& f, const QString& qpath, QString& error)
   o.cols = o.twoD ? int64_t(dims[1]) : 1;
   o.integral = type.getClass() == HighFive::DataTypeClass::Integer;
   o.wide = o.integral && type.getSize() >= 8 && H5Tget_sign(type.getId()) == H5T_SGN_NONE;
+  o.exact = o.integral && type.getSize() >= 4;
   if(o.cols == 0 || o.cols > maxPartColumns)
   {
     error = QObject::tr("Dataset %1 has %2 columns").arg(qpath).arg(o.cols);
@@ -167,11 +193,14 @@ std::optional<int64_t> toTime(T v, Dataset::TimeFormat unit) noexcept
     return Dataset::toNanoseconds(double(v), unit);
 }
 
-//! The bytes of @p rows rows of @p cols float columns and a time once read;
-//! the largest int64 when they do not fit one
-int64_t tableBytes(int64_t rows, int64_t cols, bool time) noexcept
+//! The bytes of @p rows rows of @p cols columns of @p o and a time once
+//! read; the largest int64 when they do not fit one
+int64_t tableBytes(const Opened& o, int64_t rows, int64_t cols, bool time) noexcept
 {
-  const int64_t row = cols * int64_t(sizeof(float)) + (time ? int64_t(sizeof(int64_t)) : 0);
+  // Integers float32 does not hold keep an int64 too (keepExact)
+  const int64_t value
+      = int64_t(sizeof(float)) + (o.exact ? int64_t(sizeof(int64_t)) : 0);
+  const int64_t row = cols * value + (time ? int64_t(sizeof(int64_t)) : 0);
   int64_t bytes{};
   if(rows < 0 || Dataset::detail::mul_overflow(rows, row, &bytes))
     return std::numeric_limits<int64_t>::max();
@@ -213,7 +242,7 @@ Dataset::TablePtr readTable(
   const auto cols = Dataset::detail::selectedColumns(recipe, int(o.cols));
   const int64_t rows = end - begin;
   // The rows the file says it has, before anything is reserved for them
-  if(const int64_t bytes = tableBytes(rows, int64_t(cols.size()), tc >= 0);
+  if(const int64_t bytes = tableBytes(o, rows, int64_t(cols.size()), tc >= 0);
      bytes > Dataset::detail::tableLimit())
   {
     error = QObject::tr(
@@ -289,6 +318,9 @@ Dataset::TablePtr readTable(
         });
     }
     table.endBatch(n);
+    // Past the memory budget: finish() says so
+    if(table.overBudget())
+      break;
     if(!blockOnly)
       progress.set(first + n - begin, rows);
   }
@@ -314,7 +346,7 @@ Dataset::TablePtr readFile(
     const auto all = listDatasets(f, error);
     if(all.empty())
       return {};
-    path = all.front();
+    path = all.front().path;
   }
   auto o = openDataset(f, path, error);
   if(!o)
@@ -335,7 +367,7 @@ openRecipe(const HighFive::File& f, const Dataset::Recipe& recipe, QString& erro
     const auto all = listDatasets(f, error);
     if(all.empty())
       return std::nullopt;
-    path = all.front();
+    path = all.front().path;
   }
   return openDataset(f, path, error);
 }
@@ -394,24 +426,37 @@ probeFile(const QString& file, const Dataset::Recipe* hint, QString& error)
   HDF5Serial serial;
   HighFive::SilenceHDF5 silence;
   const HighFive::File f{encodePath(file), HighFive::File::ReadOnly};
-  auto parts = listDatasets(f, error);
+  const auto parts = listDatasets(f, error);
   if(parts.empty())
     return std::nullopt;
 
   Dataset::Recipe r;
   r.format = QStringLiteral("hdf5");
-  r.sheetOrDataset = parts.front();
-  if(hint && std::find(parts.begin(), parts.end(), hint->sheetOrDataset) != parts.end())
-    r.sheetOrDataset = hint->sheetOrDataset;
   r.maxRows = 64;
 
   Dataset::Progress progress;
-  auto t = readFile(f, r, progress, error, serial);
+  Dataset::TablePtr t;
+  if(hint && std::ranges::any_of(parts, [&](const HDF5Part& p) {
+       return p.path == hint->sheetOrDataset;
+     }))
+  {
+    r.sheetOrDataset = hint->sheetOrDataset;
+    t = readFile(f, r, progress, error, serial);
+  }
+  else
+  {
+    // One that does not read, of a filter this HDF5 has not for instance, does
+    // not keep the others from being chosen. The error is that of the largest.
+    t = firstThatReads(largestFirst(parts), error, [&](const HDF5Part& p, QString& e) {
+      r.sheetOrDataset = p.path;
+      return readFile(f, r, progress, e, serial);
+    });
+  }
   if(!t)
     return std::nullopt;
   auto p = Dataset::detail::probeFromTable(*t, r.format);
   p.suggested.sheetOrDataset = r.sheetOrDataset;
-  p.parts = std::move(parts);
+  namesAndDetails(parts, p.parts, p.partDetails);
   return p;
 }
 
@@ -428,7 +473,10 @@ std::vector<QString> listHDF5Datasets(const QString& file, QString& error)
     HDF5Serial serial;
     HighFive::SilenceHDF5 silence;
     const HighFive::File f{encodePath(file), HighFive::File::ReadOnly};
-    return listDatasets(f, error);
+    std::vector<QString> names;
+    for(auto& p : listDatasets(f, error))
+      names.push_back(std::move(p.path));
+    return names;
   }
   catch(const std::exception& e)
   {
@@ -503,7 +551,7 @@ HDF5Reader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
       const auto all = listDatasets(f, error);
       if(all.empty())
         return std::nullopt;
-      name = all.front();
+      name = all.front().path;
     }
     auto o = openDataset(f, name, error);
     if(!o || recipe.timeColumn >= o->cols)
@@ -560,7 +608,8 @@ HDF5Reader::memoryEstimate(const QString& path, const Dataset::Recipe& recipe) c
     if(!o)
       return 0;
     const auto cols = Dataset::detail::selectedColumns(recipe, int(o->cols));
-    return tableBytes(rowsRead(*o, recipe), int64_t(cols.size()), recipe.timeColumn >= 0);
+    return tableBytes(
+        *o, rowsRead(*o, recipe), int64_t(cols.size()), recipe.timeColumn >= 0);
   }
   catch(...)
   {

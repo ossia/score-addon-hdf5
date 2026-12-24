@@ -99,6 +99,11 @@ TEST_CASE("NetCDF variables: coordinates are not listed", "[addons][netcdf]")
   REQUIRE(p);
   CHECK(p->suggested.format == "netcdf");
   CHECK(p->parts.size() == 4);
+  // What each holds, for the user choosing one; the first by path suggested
+  CHECK(
+      p->partDetails
+      == std::vector<QString>{
+          "6 rows, int32", "6 rows, float64", "6 rows, int16", "6 rows × 3 columns, float32"});
   CHECK(p->suggested.sheetOrDataset == "/count");
   // The time coordinate first, a date: the time column, without asking
   REQUIRE(p->names.size() == 2);

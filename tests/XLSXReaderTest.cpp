@@ -959,6 +959,20 @@ TEST_CASE("an .xlsx sheet too large as a table is an error", "[addons][xlsx]")
   CHECK(column(*t, 1)[0] == 1.f);
 }
 
+TEST_CASE("an .xlsx read of no rows has none", "[addons][xlsx]")
+{
+  Folder folder;
+  const auto file = folder.oneSheet(
+      "two.xlsx", R"(<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row>)");
+  Recipe r;
+  r.header = false;
+  for(const int64_t rows : {0, 1, 2})
+  {
+    r.maxRows = rows;
+    CHECK(readSheet(file, r)->rows == rows);
+  }
+}
+
 // One shared text of 32 KiB in each of 2048 cells: a few KiB zipped, 64 MiB
 // once each cell has its text. Refused past a budget of 16 MiB, read under
 // the default one.
