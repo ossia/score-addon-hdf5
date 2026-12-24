@@ -9,6 +9,8 @@
 
 #include <highfive/highfive.hpp>
 
+#include <H5Zdevelop.h>
+
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
@@ -96,6 +98,63 @@ TEST_CASE("the HDF5 dataset reader lists the datasets that are tables", "[addons
   REQUIRE(p);
   CHECK(p->suggested.sheetOrDataset == "/signal");
   CHECK(p->names == std::vector<std::string>{"signal"});
+}
+
+// GWOSC strain files hold a mask of 32 rows and metadata before the strain
+// itself, by path: the data is the dataset of the most values.
+TEST_CASE("an HDF5 probe suggests its largest dataset and says what each holds", "[addons][hdf5]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("strain.hdf5");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet("/meta/GPSstart", int64_t(1126259447));
+    f.createDataSet("/quality/injections/Injmask", std::vector<uint32_t>(32, 1u));
+    f.createDataSet("/quality/simple/DQmask", std::vector<int16_t>(32, 1));
+    f.createDataSet("/strain/Strain", std::vector<double>(900, 0.5));
+    // As many values as the strain, in two dimensions: after it by path
+    f.createDataSet("/xyz", std::vector<std::vector<float>>(300, std::vector<float>(3, 1.f)));
+    f.createDataSet("/eeg", std::vector<std::vector<float>>(100, std::vector<float>(4, 1.f)));
+    f.createDataSet<std::string>("/quality/names", HighFive::DataSpace({3}));
+  }
+
+  DataReader::HDF5Reader reader;
+  QString error;
+  auto p = reader.probe(path, error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  CHECK(
+      p->parts
+      == std::vector<QString>{
+          "/eeg", "/quality/injections/Injmask", "/quality/simple/DQmask", "/strain/Strain",
+          "/xyz"});
+  CHECK(
+      p->partDetails
+      == std::vector<QString>{
+          "100 rows × 4 columns, float32", "32 rows, uint32", "32 rows, int16",
+          "900 rows, float64", "300 rows × 3 columns, float32"});
+  CHECK(p->suggested.sheetOrDataset == "/strain/Strain");
+  CHECK(p->names == std::vector<std::string>{"Strain"});
+
+  // Another one asked stays: the suggestion is only for a file probed anew
+  Dataset::Recipe hint = p->suggested;
+  hint.sheetOrDataset = QStringLiteral("/quality/injections/Injmask");
+  p = reader.reprobe(path, hint, error);
+  REQUIRE(p);
+  CHECK(p->suggested.sheetOrDataset == "/quality/injections/Injmask");
+  CHECK(p->names == std::vector<std::string>{"Injmask"});
+  // One that is not in the file: the largest
+  hint.sheetOrDataset = QStringLiteral("/gone");
+  p = reader.reprobe(path, hint, error);
+  REQUIRE(p);
+  CHECK(p->suggested.sheetOrDataset == "/strain/Strain");
+
+  // A recipe without a dataset reads the first one, as saved recipes did
+  Dataset::Recipe none;
+  const auto t = read(path, none, error);
+  REQUIRE(t);
+  CHECK(t->rows == 100);
 }
 
 TEST_CASE("an HDF5 dataset of one dimension reads as one column", "[addons][hdf5]")
@@ -411,4 +470,110 @@ TEST_CASE("an HDF5 dataset compressed with deflate", "[addons][hdf5]")
   REQUIRE(t);
   REQUIRE(t->columns.size() == 3);
   CHECK(column(*t, 2) == std::vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+}
+
+// The dataset of the most values may not be one that reads as a table: a
+// recording laid out [channels, time], or one of a filter this HDF5 has not.
+// The file still opens, on the largest that reads, all of them listed.
+TEST_CASE("an HDF5 file whose largest dataset cannot be read suggests another", "[addons][hdf5]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("wide.h5");
+  // A filter there when the file is written, gone when it is read
+  static constexpr H5Z_filter_t filter = 300;
+  const H5Z_class2_t none{
+      H5Z_CLASS_T_VERS, filter, 1, 1, "gone", nullptr, nullptr,
+      [](unsigned, size_t, const unsigned[], size_t n, size_t*, void**) { return n; }};
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet<float>("/audio", HighFive::DataSpace({2, 100000}));
+    f.createDataSet("/small", std::vector<double>{1., 2.});
+    f.createDataSet("/table", std::vector<std::vector<double>>(5, {1., 2.}));
+
+    REQUIRE(H5Zregister(&none) >= 0);
+    const hsize_t dims[1] = {5000};
+    const hid_t space = H5Screate_simple(1, dims, nullptr);
+    const hid_t props = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_chunk(props, 1, dims);
+    H5Pset_filter(props, filter, H5Z_FLAG_MANDATORY, 0, nullptr);
+    const hid_t ds = H5Dcreate2(
+        f.getId(), "/filtered", H5T_NATIVE_FLOAT, space, H5P_DEFAULT, props, H5P_DEFAULT);
+    REQUIRE(ds >= 0);
+    const std::vector<float> values(5000, 1.f);
+    REQUIRE(H5Dwrite(ds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
+    H5Dclose(ds);
+    H5Pclose(props);
+    H5Sclose(space);
+  }
+  REQUIRE(H5Zunregister(filter) >= 0);
+
+  DataReader::HDF5Reader reader;
+  QString error;
+  auto p = reader.probe(path, error);
+  INFO(error.toStdString());
+  REQUIRE(p);
+  CHECK(error.isEmpty());
+  CHECK(p->suggested.sheetOrDataset == "/table");
+  CHECK(p->names.size() == 2);
+  CHECK(p->parts == std::vector<QString>{"/audio", "/filtered", "/small", "/table"});
+
+  // One asked for says why it cannot be read
+  Dataset::Recipe hint = p->suggested;
+  hint.sheetOrDataset = QStringLiteral("/audio");
+  CHECK_FALSE(reader.reprobe(path, hint, error));
+  CHECK(error.contains("100000 columns"));
+}
+
+// Links that make a group its own descendant: each dataset once, by its
+// shortest path, not once per turn (2^32 of them with two such links).
+TEST_CASE("the datasets of an HDF5 file whose groups loop are listed once", "[addons][hdf5]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("loop.h5");
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet("/run/x", std::vector<double>{1., 2.});
+    f.createDataSet("/y", std::vector<double>{1., 2.});
+    REQUIRE(H5Lcreate_hard(f.getId(), "/", f.getId(), "/run/up", H5P_DEFAULT, H5P_DEFAULT) >= 0);
+    // Not a loop: the group by another name
+    REQUIRE(H5Lcreate_soft("/run", f.getId(), "/last", H5P_DEFAULT, H5P_DEFAULT) >= 0);
+  }
+  QString error;
+  CHECK(
+      DataReader::listHDF5Datasets(path, error)
+      == std::vector<QString>{"/last/x", "/run/x", "/y"});
+}
+
+// As the NetCDF reader: int64 exact over its range, uint64 past it the
+// nearest float, not clipped.
+TEST_CASE("HDF5: integers float32 does not hold are kept exactly", "[addons][hdf5][exact]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("ids.h5");
+  constexpr int64_t big = 9'007'199'254'740'993;
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet("/ids", std::vector<int64_t>{1, 16'777'217, big, INT64_MAX});
+    f.createDataSet("/u", std::vector<uint64_t>{1, 18'446'744'073'709'551'615u});
+  }
+  QString error;
+  Dataset::Recipe r;
+  r.sheetOrDataset = "/ids";
+  auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  REQUIRE(t->columns[0].exact >= 0);
+  CHECK(*t->exact(0, 0) == 1);
+  CHECK(*t->exact(0, 1) == 16'777'217);
+  CHECK(*t->exact(0, 2) == big);
+  CHECK(*t->exact(0, 3) == INT64_MAX);
+
+  r.sheetOrDataset = "/u";
+  t = read(path, r, error);
+  REQUIRE(t);
+  CHECK(t->columns[0].exact == -1);
+  CHECK(t->numeric(0, 1)[0] == float(18'446'744'073'709'551'615.));
 }

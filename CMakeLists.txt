@@ -135,6 +135,8 @@ endif()
 if(TARGET score_plugin_dataset)
   add_library(score_addon_datareader
       DataReader/HDF5ChunkCache.hpp
+      DataReader/HDF5Parts.hpp
+      DataReader/HDF5Walk.hpp
       DataReader/HDF5Reader.hpp
       DataReader/HDF5Reader.cpp
       DataReader/NetCDFReader.hpp

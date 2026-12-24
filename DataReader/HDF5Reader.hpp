@@ -19,6 +19,10 @@ std::vector<QString> listHDF5Datasets(const QString& file, QString& error);
  * @brief HDF5 files (.h5, .hdf5) as Datasets: one dataset, by path in
  * Recipe::sheetOrDataset (empty: the first one listHDF5Datasets gives).
  *
+ * The probe lists every dataset with its rows, columns and type, and
+ * suggests the one of the most values (the first by path among those): the
+ * data, not the masks and metadata beside it.
+ *
  * A dataset of one dimension is one column named after it; one of two
  * dimensions (rows, columns) gives a column per second index, "col0",
  * "col1", ... An integer time column, nanoseconds since the epoch for
