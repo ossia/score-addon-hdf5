@@ -113,6 +113,7 @@ endif()
 # process: a file dropped on the timeline becomes a Dataset.
 if(TARGET score_plugin_dataset)
   add_library(score_addon_datareader
+      DataReader/HDF5ChunkCache.hpp
       DataReader/HDF5Reader.hpp
       DataReader/HDF5Reader.cpp
       DataReader/NetCDFReader.hpp
@@ -142,6 +143,7 @@ if(COMMAND score_register_license)
 endif()
 
 add_library(score_addon_hdf5
+    DataReader/HDF5ChunkCache.hpp
     DataReader/HDF5Ports.hpp
     DataReader/HDF5Ports.cpp
 )
@@ -258,6 +260,31 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
     "${CMAKE_CURRENT_SOURCE_DIR}")
   target_compile_definitions(score_addon_netcdf_reader_test PRIVATE
     NETCDF_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+
+  # HDF5 datasets and NetCDF variables over the memory budget: indexed, then
+  # played from the file by blocks of rows through the Dataset node. Large
+  # files are written in the build tree and removed after.
+  score_add_test(score_addon_hdf5_stream_test
+    SOURCES
+      tests/HDF5StreamTest.cpp
+      DataReader/HDF5Reader.cpp
+      DataReader/NetCDFReader.cpp
+    PLUGINS
+      score_plugin_dataset
+      score_lib_hdf5
+    LIBS
+      HighFive::HighFive
+      ${ossia_hdf5_lib})
+  target_include_directories(score_addon_hdf5_stream_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${SCORE_ROOT_SOURCE_DIR}/src/plugins/score-plugin-dataset/tests"
+    "${SCORE_ROOT_SOURCE_DIR}/tests/unit")
+  target_compile_definitions(score_addon_hdf5_stream_test PRIVATE
+    NETCDF_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+    HDF5_STREAM_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}")
+  if(TEST score_addon_hdf5_stream_test)
+    set_tests_properties(score_addon_hdf5_stream_test PROPERTIES TIMEOUT 600)
+  endif()
 
   # The Dataset reader on several files from several threads at once, as the
   # task pool runs it: on the add-on's HDF5 with the path of an HDF5 that is

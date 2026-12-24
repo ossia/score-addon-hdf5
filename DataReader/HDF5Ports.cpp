@@ -5,6 +5,7 @@
 #include <ossia/network/common/destination_qualifiers.hpp>
 
 #include <DataReader/HDF5Serial.hpp>
+#include <DataReader/HDF5ChunkCache.hpp>
 #include <DataReader/IncludeH5.hpp>
 #include <highfive/highfive.hpp>
 
@@ -121,7 +122,7 @@ bool readHDF5Rows(
     HDF5Serial serial;
     HighFive::SilenceHDF5 silence;
     const HighFive::File f{encodePath(src.filename), HighFive::File::ReadOnly};
-    const auto ds = f.getDataSet(src.dataset);
+    const auto ds = openDataSetCached(f, src.dataset);
     for(std::size_t done = 0; done < count; done += block)
     {
       offset[0] = first + done;
