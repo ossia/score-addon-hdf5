@@ -19,9 +19,12 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QAbstractItemView>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QLabel>
+#include <QLocale>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
@@ -34,6 +37,7 @@
 #include <Dataset/ImportDialog.hpp>
 #include <Dataset/Model.hpp>
 #include <Dataset/Settings/Model.hpp>
+#include <Dataset/SettingsTabs.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <highfive/highfive.hpp>
 #include <score_test/App.hpp>
@@ -510,13 +514,14 @@ TEST_CASE("an .h5 drops as a Dataset of all the columns of a dataset", "[addons]
       checkMatrix(*table(res));
     }
 
-    SECTION("several: the one picked")
+    SECTION("several: the largest offered, the one picked")
     {
       const auto file = h5(folder, "two.h5", [](HighFive::File& f) {
         f.createDataSet("/a", std::vector<double>{1., 2.});
         f.createDataSet("/m", matrix);
       });
       QStringList offered;
+      QString suggested;
       DialogAnswer answer{[&](QWidget& w) {
         auto* d = expectDialog<Dataset::ImportDialog>(w);
         if(!d)
@@ -524,7 +529,8 @@ TEST_CASE("an .h5 drops as a Dataset of all the columns of a dataset", "[addons]
         if(auto* part = d->findChild<QComboBox*>("part"))
         {
           offered = items(*part);
-          part->setCurrentIndex(part->findText("/m"));
+          suggested = part->currentData().toString();
+          part->setCurrentIndex(part->findData(QStringLiteral("/a")));
           waitFor([&] { return !d->busy(); });
           d->accept();
         }
@@ -533,11 +539,33 @@ TEST_CASE("an .h5 drops as a Dataset of all the columns of a dataset", "[addons]
       }};
       const auto res = drop(*doc, file);
       CHECK(answer.asked);
-      CHECK(offered == QStringList{"/a", "/m"});
+      CHECK(offered == QStringList{"/a (2 rows, float64)", "/m (4 rows × 3 columns, float32)"});
+      CHECK(suggested == "/m");
       CHECK(res.drops == 1);
       REQUIRE(res.dataset);
-      CHECK(res.dataset->recipe().sheetOrDataset == "/m");
-      checkMatrix(*table(res));
+      CHECK(res.dataset->recipe().sheetOrDataset == "/a");
+      const auto t = table(res);
+      CHECK(names(*t) == std::vector<std::string>{"a"});
+      CHECK(values(*t, 0) == std::vector<ossia::value>{1.f, 2.f});
+    }
+
+    SECTION("several, taken as suggested: the largest")
+    {
+      const auto file = h5(folder, "strain.h5", [](HighFive::File& f) {
+        f.createDataSet("/quality/injections/Injmask", std::vector<uint32_t>(32, 1u));
+        f.createDataSet("/strain/Strain", std::vector<double>(100, 0.25));
+      });
+      DialogAnswer answer{[&](QWidget& w) {
+        if(auto* d = expectDialog<Dataset::ImportDialog>(w))
+          d->accept();
+      }};
+      const auto res = drop(*doc, file);
+      CHECK(answer.asked);
+      REQUIRE(res.dataset);
+      CHECK(res.dataset->recipe().sheetOrDataset == "/strain/Strain");
+      const auto t = table(res);
+      CHECK(names(*t) == std::vector<std::string>{"Strain"});
+      CHECK(t->rows == 100);
     }
 
     SECTION("not an HDF5 file: an error, no drop")
@@ -599,7 +627,7 @@ TEST_CASE("a NetCDF file drops as a Dataset of a variable and its time", "[addon
         if(auto* part = d->findChild<QComboBox*>("part"))
         {
           offered = items(*part);
-          part->setCurrentIndex(part->findText("/wind"));
+          part->setCurrentIndex(part->findData(QStringLiteral("/wind")));
           waitFor([&] { return !d->busy(); });
           d->accept();
         }
@@ -608,7 +636,11 @@ TEST_CASE("a NetCDF file drops as a Dataset of a variable and its time", "[addon
       }};
       const auto res = drop(*doc, file);
       CHECK(answer.asked);
-      CHECK(offered == QStringList{"/count", "/sub/pressure", "/temp", "/wind"});
+      CHECK(
+          offered
+          == QStringList{
+              "/count (6 rows, int32)", "/sub/pressure (6 rows, float64)",
+              "/temp (6 rows, int16)", "/wind (6 rows × 3 columns, float32)"});
       REQUIRE(res.dataset);
       CHECK(res.dataset->recipe().sheetOrDataset == "/wind");
       const auto t = table(res);
@@ -632,5 +664,100 @@ TEST_CASE("a NetCDF file drops as a Dataset of a variable and its time", "[addon
       CHECK(answer.asked);
       CHECK(message.contains(u"NetCDF-3"));
     }
+  });
+}
+
+namespace
+{
+//! With DATASET_SCREEN_DIR set, @p w saved there as @p name.png
+void screenshot(QWidget& w, const QString& name)
+{
+  const QString out = qEnvironmentVariable("DATASET_SCREEN_DIR");
+  if(out.isEmpty())
+    return;
+  QDir{}.mkpath(out);
+  QCoreApplication::processEvents();
+  w.grab().save(out + "/" + name + ".png");
+}
+}
+
+// A GWOSC strain file of the samples (SCORE_DATASET_SAMPLES, skipped when it
+// is unset), as dropped: the strain is suggested, not the 32-row mask that
+// comes first by path, and each dataset is offered with what it holds. Then
+// in the editor, another dataset chosen and undone.
+TEST_CASE("a GWOSC strain file offers its strain", "[addons][hdf5][drop][app][samples]")
+{
+  const QString samples = qEnvironmentVariable("SCORE_DATASET_SAMPLES");
+  const QString file
+      = samples + "/hdf5/gwosc_GW150914_H-H1_GWOSC_4KHZ_R1-1126259447-32.hdf5";
+  if(samples.isEmpty() || !QFileInfo::exists(file))
+    SKIP("SCORE_DATASET_SAMPLES is not set, or has no GWOSC file");
+
+  score::test::run_in_app([&](const score::GUIApplicationContext& ctx) {
+    auto* doc = score::test::new_document(ctx);
+    REQUIRE(doc);
+    noImportDialog(ctx);
+
+    QStringList offered;
+    QString suggested;
+    DialogAnswer answer{[&](QWidget& w) {
+      auto* d = expectDialog<Dataset::ImportDialog>(w);
+      if(!d)
+        return;
+      if(auto* part = d->findChild<QComboBox*>("part"))
+      {
+        offered = items(*part);
+        suggested = part->currentData().toString();
+        screenshot(*d, "import-ligo");
+        part->showPopup();
+        if(auto* popup = part->view()->window())
+          screenshot(*popup, "import-ligo-tables");
+        part->hidePopup();
+      }
+      d->accept();
+    }};
+    const auto res = drop(*doc, file);
+    CHECK(answer.asked);
+    CHECK(
+        offered
+        == QStringList{
+            "/quality/injections/Injmask (32 rows, uint32)",
+            "/quality/simple/DQmask (32 rows, uint32)",
+            "/strain/Strain (" + QLocale{}.toString(131072) + " rows, float64)"});
+    CHECK(suggested == "/strain/Strain");
+    REQUIRE(res.dataset);
+    auto& data = *res.dataset;
+    CHECK(data.recipe().sheetOrDataset == "/strain/Strain");
+    CHECK(table(res)->rows == 131072);
+
+    // In the editor: another dataset, one step, undone
+    Dataset::SettingsTabs tabs{data, doc->context(), nullptr};
+    REQUIRE(waitFor([&] { return !tabs.busy(); }));
+    auto* part = tabs.findChild<QComboBox*>("part");
+    REQUIRE(part);
+    CHECK(part->isVisibleTo(&tabs));
+    CHECK(items(*part) == offered);
+    CHECK(part->currentData().toString() == "/strain/Strain");
+    tabs.resize(640, 420);
+    tabs.show();
+    screenshot(tabs, "editor-ligo-source");
+
+    auto& stack = doc->commandStack();
+    const int before = stack.currentIndex();
+    part->setCurrentIndex(part->findData(QStringLiteral("/quality/simple/DQmask")));
+    REQUIRE(waitFor([&] { return !tabs.busy(); }));
+    CHECK(stack.currentIndex() == before + 1);
+    CHECK(data.recipe().sheetOrDataset == "/quality/simple/DQmask");
+    REQUIRE(waitFor([&] {
+      return data.status() == Dataset::ProcessModel::Status::Ready && data.table()
+             && data.table()->rows == 32;
+    }));
+    stack.undo();
+    CHECK(data.recipe().sheetOrDataset == "/strain/Strain");
+    REQUIRE(waitFor([&] {
+      return data.status() == Dataset::ProcessModel::Status::Ready && data.table()
+             && data.table()->rows == 131072;
+    }));
+    tabs.hide();
   });
 }

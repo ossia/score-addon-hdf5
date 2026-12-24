@@ -5,8 +5,10 @@
 
 #include <ossia/math/safe_math.hpp>
 
+#include <DataReader/HDF5Parts.hpp>
 #include <DataReader/HDF5ChunkCache.hpp>
 #include <DataReader/HDF5Serial.hpp>
+#include <DataReader/HDF5Walk.hpp>
 #include <DataReader/IncludeH5.hpp>
 #include <highfive/highfive.hpp>
 
@@ -320,14 +322,12 @@ CFAttributes readCF(const HighFive::DataSet& ds)
 }
 
 /// Walk ///
-//! Groups deeper than this are not listed
-constexpr int maxNetCDFDepth = 32;
-
 template <typename Node>
 void walkNetCDF(
-    const Node& node, const std::string& prefix, std::vector<QString>& out, int depth)
+    const Node& node, const std::string& prefix, std::vector<HDF5Part>& out,
+    HDF5GroupPath& groups)
 {
-  if(depth > maxNetCDFDepth)
+  if(!groups.enter(node.getId()))
     return;
   for(const auto& name : node.listObjectNames())
   {
@@ -337,14 +337,15 @@ void walkNetCDF(
       switch(node.getObjectType(name))
       {
         case HighFive::ObjectType::Group:
-          walkNetCDF(node.getGroup(name), path, out, depth + 1);
+          walkNetCDF(node.getGroup(name), path, out, groups);
           break;
         case HighFive::ObjectType::Dataset: {
           const auto ds = node.getDataSet(name);
-          const auto dims = ds.getDimensions().size();
-          if((dims == 1 || dims == 2) && isNetCDFNumeric(ds.getDataType())
+          const auto dims = ds.getDimensions();
+          const auto type = ds.getDataType();
+          if((dims.size() == 1 || dims.size() == 2) && isNetCDFNumeric(type)
              && !isDimensionScale(ds.getId()))
-            out.push_back(QString::fromStdString(path));
+            out.push_back(makePart(path, dims, type));
           break;
         }
         default:
@@ -356,12 +357,14 @@ void walkNetCDF(
       // A dangling or external link: not a variable of this file
     }
   }
+  groups.leave();
 }
 
-std::vector<QString> listVariables(const HighFive::File& f, QString& error)
+std::vector<HDF5Part> listVariables(const HighFive::File& f, QString& error)
 {
-  std::vector<QString> res;
-  walkNetCDF(f, std::string{}, res, 0);
+  std::vector<HDF5Part> res;
+  HDF5GroupPath groups;
+  walkNetCDF(f.getGroup("/"), std::string{}, res, groups);
   if(res.empty())
     error = QObject::tr(
         "The file has no variable of numbers in one or two dimensions");
@@ -802,7 +805,7 @@ openNetCDFRecipe(const HighFive::File& f, const Dataset::Recipe& recipe, QString
     const auto all = listVariables(f, error);
     if(all.empty())
       return std::nullopt;
-    name = all.front();
+    name = all.front().path;
   }
   return openVariable(f, name, error);
 }
@@ -880,27 +883,42 @@ probeNetCDF(const QString& file, const Dataset::Recipe* hint, QString& error)
   HDF5Serial serial;
   HighFive::SilenceHDF5 silence;
   const HighFive::File f{encodeNetCDFPath(file), HighFive::File::ReadOnly};
-  auto parts = listVariables(f, error);
+  const auto parts = listVariables(f, error);
   if(parts.empty())
     return std::nullopt;
 
   Dataset::Recipe r;
   r.format = QStringLiteral("netcdf");
-  r.sheetOrDataset = parts.front();
-  if(hint && std::find(parts.begin(), parts.end(), hint->sheetOrDataset) != parts.end())
-    r.sheetOrDataset = hint->sheetOrDataset;
   r.maxRows = 64;
 
-  auto v = openVariable(f, r.sheetOrDataset, error);
-  if(!v)
-    return std::nullopt;
   Dataset::Progress progress;
-  auto t = readVariable(*v, r, 0, rowsRead(*v, r), progress, error, serial);
+  std::optional<Variable> v;
+  const auto readPart = [&](const HDF5Part& p, QString& e) -> Dataset::TablePtr {
+    r.sheetOrDataset = p.path;
+    v = openVariable(f, p.path, e);
+    return v ? readVariable(*v, r, 0, rowsRead(*v, r), progress, e, serial) : nullptr;
+  };
+  Dataset::TablePtr t;
+  const auto asked = std::ranges::find_if(parts, [&](const HDF5Part& p) {
+    return hint && p.path == hint->sheetOrDataset;
+  });
+  if(asked != parts.end())
+    t = readPart(*asked, error);
+  else
+  {
+    // The first, by path, that reads as a table
+    std::vector<const HDF5Part*> order;
+    order.reserve(parts.size());
+    for(const auto& p : parts)
+      order.push_back(&p);
+    std::ranges::stable_partition(order, &HDF5Part::readable);
+    t = firstThatReads(order, error, readPart);
+  }
   if(!t)
     return std::nullopt;
   auto p = Dataset::detail::probeColumnar(*t, plansOf(*v), r.format);
   p.suggested.sheetOrDataset = r.sheetOrDataset;
-  p.parts = std::move(parts);
+  namesAndDetails(parts, p.parts, p.partDetails);
   return p;
 }
 
@@ -1129,7 +1147,10 @@ std::vector<QString> listNetCDFVariables(const QString& file, QString& error)
     HDF5Serial serial;
     HighFive::SilenceHDF5 silence;
     const HighFive::File f{encodeNetCDFPath(file), HighFive::File::ReadOnly};
-    return listVariables(f, error);
+    std::vector<QString> names;
+    for(auto& p : listVariables(f, error))
+      names.push_back(std::move(p.path));
+    return names;
   }
   catch(const std::exception& e)
   {
@@ -1204,7 +1225,7 @@ NetCDFReader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
       const auto all = listVariables(f, error);
       if(all.empty())
         return std::nullopt;
-      name = all.front();
+      name = all.front().path;
     }
     auto v = openVariable(f, name, error);
     const int tc = recipe.timeColumn;
@@ -1378,7 +1399,7 @@ Dataset::TablePtr NetCDFReader::read(
       const auto all = listVariables(f, error);
       if(all.empty())
         return {};
-      name = all.front();
+      name = all.front().path;
     }
     auto v = openVariable(f, name, error);
     if(!v)
