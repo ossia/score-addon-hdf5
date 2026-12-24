@@ -2,6 +2,7 @@
 
 #include <Dataset/Readers/Columnar.hpp>
 #include <DataReader/HDF5Walk.hpp>
+#include <DataReader/HDF5Serial.hpp>
 #include <DataReader/IncludeH5.hpp>
 #include <highfive/highfive.hpp>
 
@@ -175,7 +176,7 @@ std::optional<int64_t> toTime(T v, Dataset::TimeUnit unit) noexcept
 template <typename T>
 Dataset::TablePtr readTable(
     const Opened& o, const Dataset::Recipe& recipe, Dataset::Progress& progress,
-    QString& error)
+    QString& error, HDF5Serial& serial)
 {
   const int tc = recipe.timeColumn;
   if(tc >= o.cols)
@@ -208,6 +209,7 @@ Dataset::TablePtr readTable(
       return {};
     }
     const int64_t n = std::min(chunk, rows - first);
+    serial.yield();
     readRows(o, first, n, buf.data());
     for(int64_t i = 0; i < n; i++)
     {
@@ -239,7 +241,7 @@ Dataset::TablePtr readTable(
 
 Dataset::TablePtr readFile(
     const HighFive::File& f, const Dataset::Recipe& recipe, Dataset::Progress& progress,
-    QString& error)
+    QString& error, HDF5Serial& serial)
 {
   QString path = recipe.sheetOrDataset;
   if(path.isEmpty())
@@ -252,13 +254,14 @@ Dataset::TablePtr readFile(
   auto o = openDataset(f, path, error);
   if(!o)
     return {};
-  return o->integral ? readTable<int64_t>(*o, recipe, progress, error)
-                     : readTable<double>(*o, recipe, progress, error);
+  return o->integral ? readTable<int64_t>(*o, recipe, progress, error, serial)
+                     : readTable<double>(*o, recipe, progress, error, serial);
 }
 
 std::optional<Dataset::Probe>
 probeFile(const QString& file, const Dataset::Recipe* hint, QString& error)
 {
+  HDF5Serial serial;
   HighFive::SilenceHDF5 silence;
   const HighFive::File f{encodePath(file), HighFive::File::ReadOnly};
   auto parts = listDatasets(f, error);
@@ -273,7 +276,7 @@ probeFile(const QString& file, const Dataset::Recipe* hint, QString& error)
   r.maxRows = 64;
 
   Dataset::Progress progress;
-  auto t = readFile(f, r, progress, error);
+  auto t = readFile(f, r, progress, error, serial);
   if(!t)
     return std::nullopt;
   auto p = Dataset::detail::probeFromTable(*t, r.format);
@@ -292,6 +295,7 @@ std::vector<QString> listHDF5Datasets(const QString& file, QString& error)
 {
   try
   {
+    HDF5Serial serial;
     HighFive::SilenceHDF5 silence;
     const HighFive::File f{encodePath(file), HighFive::File::ReadOnly};
     return listDatasets(f, error);
@@ -359,6 +363,7 @@ HDF5Reader::timeSpan(const QString& path, const Dataset::Recipe& recipe) const
     return std::nullopt;
   try
   {
+    HDF5Serial serial;
     HighFive::SilenceHDF5 silence;
     const HighFive::File f{encodePath(path), HighFive::File::ReadOnly};
     QString error;
@@ -417,9 +422,10 @@ Dataset::TablePtr HDF5Reader::read(
 {
   try
   {
+    HDF5Serial serial;
     HighFive::SilenceHDF5 silence;
     const HighFive::File f{encodePath(path), HighFive::File::ReadOnly};
-    return readFile(f, recipe, progress, error);
+    return readFile(f, recipe, progress, error, serial);
   }
   catch(const std::bad_alloc&)
   {

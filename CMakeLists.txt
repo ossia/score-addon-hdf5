@@ -88,6 +88,8 @@ if(TARGET score_plugin_dataset)
   add_library(score_addon_datareader
       DataReader/HDF5Reader.hpp
       DataReader/HDF5Reader.cpp
+      DataReader/HDF5Serial.hpp
+      DataReader/HDF5Serial.cpp
       DataReader/XLSXReader.hpp
       DataReader/XLSXReader.cpp
 
@@ -197,6 +199,7 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
       DataReader/HDF5DataReader.cpp
       DataReader/HDF5Texture.cpp
       DataReader/HDF5Reader.cpp
+      DataReader/HDF5Serial.cpp
     PLUGINS
       score_plugin_dataset
     LIBS
@@ -206,6 +209,54 @@ if(SCORE_TESTING AND COMMAND score_add_test AND TARGET score_addon_datareader)
   target_include_directories(score_addon_hdf5_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${SCORE_ROOT_SOURCE_DIR}/3rdparty/avendish/include")
+
+  # The Dataset reader on several files from several threads at once, as the
+  # task pool runs it: on the add-on's HDF5 with the path of an HDF5 that is
+  # not thread-safe forced...
+  score_add_test(score_addon_hdf5_concurrency_test
+    SOURCES
+      tests/HDF5ConcurrencyTest.cpp
+      DataReader/HDF5Reader.cpp
+      DataReader/HDF5Serial.cpp
+    PLUGINS
+      score_plugin_dataset
+    LIBS
+      HighFive::HighFive
+      ${ossia_hdf5_lib})
+  target_compile_definitions(score_addon_hdf5_concurrency_test PRIVATE
+    SCORE_HDF5_FORCE_SERIAL)
+  target_include_directories(score_addon_hdf5_concurrency_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+
+  # ... and on a system HDF5 that is not thread-safe when there is one: what a
+  # build with OSSIA_USE_SYSTEM_LIBRARIES gets on most systems.
+  if(NOT OSSIA_USE_SYSTEM_LIBRARIES AND NOT WIN32)
+    find_path(SCORE_HDF5_SYSTEM_INCLUDE_DIR H5pubconf.h PATH_SUFFIXES hdf5/serial)
+    find_library(SCORE_HDF5_SYSTEM_LIBRARY NAMES hdf5_serial hdf5)
+    mark_as_advanced(SCORE_HDF5_SYSTEM_INCLUDE_DIR SCORE_HDF5_SYSTEM_LIBRARY)
+    if(SCORE_HDF5_SYSTEM_INCLUDE_DIR AND SCORE_HDF5_SYSTEM_LIBRARY)
+      file(STRINGS "${SCORE_HDF5_SYSTEM_INCLUDE_DIR}/H5pubconf.h" _h5_threadsafe
+        REGEX "^#[ \t]*define[ \t]+H5_HAVE_THREADSAFE")
+      if(NOT _h5_threadsafe)
+        score_add_test(score_addon_hdf5_system_concurrency_test
+          SOURCES
+            tests/HDF5ConcurrencyTest.cpp
+            DataReader/HDF5Reader.cpp
+            DataReader/HDF5Serial.cpp
+          PLUGINS
+            score_plugin_dataset
+          LIBS
+            HighFive::Include
+            "${SCORE_HDF5_SYSTEM_LIBRARY}")
+        target_include_directories(score_addon_hdf5_system_concurrency_test PRIVATE
+          "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(NOT SCORE_HDF5_SYSTEM_INCLUDE_DIR IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+          target_include_directories(score_addon_hdf5_system_concurrency_test BEFORE PRIVATE
+            "${SCORE_HDF5_SYSTEM_INCLUDE_DIR}")
+        endif()
+      endif()
+    endif()
+  endif()
 
   # The .xlsx reader on workbooks the test writes: sheet listing, cell types,
   # gaps, header and skipped rows, namespace prefixes and damaged files.
