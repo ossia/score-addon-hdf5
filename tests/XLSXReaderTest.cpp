@@ -570,6 +570,27 @@ TEST_CASE("an .xlsx time column of dates reads as times", "[addons][xlsx]")
   CHECK(reader.timeSpan(file, p->suggested) == 1'500'000'000);
 }
 
+// A time going back: sorted, the rows move; as stored, they stay, the time
+// that goes back playing at the one before it.
+TEST_CASE("an .xlsx sheet of rows out of time order, sorted or as stored", "[addons][xlsx]")
+{
+  Folder folder;
+  const auto file = folder.oneSheet("back.xlsx", R"(
+<row r="1"><c r="A1" t="inlineStr"><is><t>t</t></is></c><c r="B1" t="inlineStr"><is><t>v</t></is></c></row>
+<row r="2"><c r="A2"><v>0</v></c><c r="B2"><v>1</v></c></row>
+<row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>2</v></c></row>
+<row r="4"><c r="A4"><v>1</v></c><c r="B4"><v>3</v></c></row>)");
+  Dataset::Recipe r;
+  r.timeColumn = 0;
+  r.timeUnit = Dataset::TimeUnit::Seconds;
+  const auto sorted = readSheet(file, r);
+  CHECK(column(*sorted, 0) == std::vector<float>{1.f, 3.f, 2.f});
+  r.order = Dataset::RowOrder::AsStored;
+  const auto stored = readSheet(file, r);
+  CHECK(column(*stored, 0) == std::vector<float>{1.f, 2.f, 3.f});
+  CHECK(stored->time == std::vector<int64_t>{0, 2'000'000'000, 2'000'000'000});
+}
+
 TEST_CASE("an .xlsx read stops when cancelled", "[addons][xlsx]")
 {
   Folder folder;

@@ -236,6 +236,7 @@ Dataset::TablePtr readTable(
     table.addColumn(plan, plan.name, {});
   }
   table.setTimeColumn(tc >= 0);
+  table.setOrder(recipe.order);
   table.reserve(rows);
 
   // Blocks of whole rows, about a million values each: the memory stays
