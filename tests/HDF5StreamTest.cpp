@@ -330,6 +330,58 @@ TEST_CASE("HDF5 stream: a dataset streamed reads as it loads", "[addons][hdf5][s
   QString error;
   CHECK(!reader.openStream(path, unsorted, p, error));
   CHECK(error.contains(QStringLiteral("time order")));
+
+  // As stored: streamed without a sort, in the order of the file, the time
+  // that goes back playing at the one before it; the same read whole
+  unsorted.order = RowOrder::AsStored;
+  for(const int64_t blocks : {1, 2})
+  {
+    INFO("block rows " << blocks);
+    reader.blockRows = blocks;
+    auto stored = sameAsFull(reader, path, unsorted);
+    CHECK(stored->schema.time == std::vector<int64_t>{2'000'000'000, 2'000'000'000});
+    Table rows;
+    REQUIRE(stored->source->read(0, 2, rows, error));
+    CHECK(rows.numeric(0, 0)[0] == 1.f);
+    CHECK(rows.numeric(0, 1)[0] == 2.f);
+  }
+}
+
+// Ids, and in another block the largest integer, as a sentinel: the exact
+// values are the same read whole and played from the file.
+TEST_CASE("HDF5 stream: exact integers beside the largest one", "[addons][hdf5][stream][exact]")
+{
+  QTemporaryDir dir{scratchDir() + QStringLiteral("/hdf5-stream-XXXXXX")};
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath(QStringLiteral("sentinel.h5"));
+  std::vector<int64_t> ids;
+  for(int64_t r = 0; r < 300; r++)
+    ids.push_back(r == 150 ? INT64_MAX : 16'777'217 + 2 * r);
+  {
+    HDF5Serial serial;
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    f.createDataSet("/ids", ids);
+  }
+  HDF5Reader reader;
+  reader.blockRows = 100;
+  Recipe r;
+  r.sheetOrDataset = QStringLiteral("/ids");
+  const auto s = sameAsFull(reader, path, r);
+
+  r.format = reader.format();
+  Progress p;
+  QString error;
+  const auto full = reader.read(path, r, p, error);
+  REQUIRE(full);
+  Table rows;
+  REQUIRE(s->source->read(0, 300, rows, error));
+  REQUIRE(full->columns[0].exact >= 0);
+  REQUIRE(rows.columns[0].exact >= 0);
+  int wrong = 0;
+  for(int64_t i = 0; i < 300; i++)
+    if(*full->exact(0, i) != ids[i] || *rows.exact(0, i) != ids[i])
+      wrong++;
+  CHECK(wrong == 0);
 }
 
 TEST_CASE("NetCDF stream: a variable streamed reads as it loads", "[addons][netcdf][stream]")

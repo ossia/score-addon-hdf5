@@ -786,6 +786,7 @@ Dataset::TablePtr readVariable(
     // A block without a row that has a time: no rows, not an error
     return std::make_shared<Dataset::Table>();
   }
+  table.setOrder(recipe.order);
   return table.finish(recipe.rate > 0. ? recipe.rate : 1., error);
 }
 

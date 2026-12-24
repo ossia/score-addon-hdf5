@@ -649,6 +649,7 @@ buildTable(const Sheet& s, const Dataset::Recipe& recipe, QString& error)
     b.setUnit(k, units[cols[k]]);
   }
   b.setRate(recipe.rate > 0. ? recipe.rate : 1.);
+  b.setOrder(recipe.order);
   b.reserve(s.rowCount());
 
   int64_t withoutTime = 0;
