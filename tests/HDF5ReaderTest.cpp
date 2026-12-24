@@ -3,12 +3,14 @@
 // The HDF5 processes are tested through score's binding in HDF5ExecTest.cpp.
 
 #include <DataReader/HDF5Reader.hpp>
+#include <Dataset/Readers/MappedFile.hpp>
 
 #include <ossia/math/safe_math.hpp>
 
 #include <highfive/highfive.hpp>
 
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 
 #include <catch2/catch_test_macros.hpp>
@@ -317,3 +319,65 @@ TEST_CASE("the time span of an HDF5 dataset not in time order", "[addons][hdf5]"
   DataReader::HDF5Reader reader;
   CHECK(reader.timeSpan(path, r) == std::optional<int64_t>{100'000'000'000});
 }
+
+// A chunked dataset of 2^61 rows of which none is written: a few KiB on disk,
+// past what an int64 counts of its bytes. Its estimate is past the budget, so
+// it plays from the file; read whole, it is refused before anything is
+// reserved. A dataset of 4 Mi rows, under the budget, reads.
+TEST_CASE("an HDF5 dataset that says it holds more than the memory budget", "[addons][hdf5][limits]")
+{
+  QTemporaryDir dir;
+  REQUIRE(dir.isValid());
+  const QString path = dir.filePath("huge.h5");
+  constexpr int64_t huge = int64_t(1) << 61;
+  constexpr int64_t large = int64_t(4) << 20;
+  {
+    HighFive::File f{path.toStdString(), HighFive::File::Truncate};
+    HighFive::DataSetCreateProps chunked;
+    chunked.add(HighFive::Chunking({1024}));
+    f.createDataSet<float>(
+        "/huge", HighFive::DataSpace({hsize_t(huge)}, {HighFive::DataSpace::UNLIMITED}),
+        chunked);
+    f.createDataSet("/large", std::vector<float>(std::size_t(large), 0.5f));
+  }
+  CHECK(QFileInfo{path}.size() < 64 * 1024 * 1024);
+
+  DataReader::HDF5Reader reader;
+  Dataset::Recipe r;
+  r.format = reader.format();
+  r.sheetOrDataset = "/huge";
+  r.timeColumn = -1;
+  const int64_t estimate = reader.memoryEstimate(path, r);
+  INFO("estimate " << estimate);
+  CHECK(estimate > Dataset::detail::decodeLimit());
+  QString error;
+  CHECK(!read(path, r, error));
+  INFO(error.toStdString());
+  CHECK(error.contains(QString::number(huge)));
+  CHECK(error.contains("budget"));
+
+  r.sheetOrDataset = "/large";
+  error.clear();
+  CHECK(reader.memoryEstimate(path, r) == large * 4);
+  const auto t = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(t);
+  CHECK(t->rows == large);
+
+  // Past a budget of 1 MiB its 16 MiB are refused; asked for whole, read
+  struct Budget
+  {
+    Budget() { Dataset::detail::setMemoryBudget(int64_t(1) << 20); }
+    ~Budget() { Dataset::detail::setMemoryBudget(Dataset::detail::defaultMemoryBudget); }
+  } budget;
+  error.clear();
+  CHECK(!read(path, r, error));
+  CHECK(error.contains("budget"));
+  Dataset::detail::TableLimit whole{Dataset::detail::maxDecodedBatch};
+  error.clear();
+  const auto w = read(path, r, error);
+  INFO(error.toStdString());
+  REQUIRE(w);
+  CHECK(w->rows == large);
+}
+
